@@ -79,6 +79,16 @@ final class HangulInputController: IMKInputController {
     nonisolated(unsafe) static weak var current: HangulInputController?
     private weak var currentClient: AnyObject?
 
+    /// 조합 커밋이 늦게 도착하면 클라이언트가 먼저 소비해버리는 키들.
+    /// 조합 중이면 선제 커밋 후 짧은 딜레이를 두고 원본 키를 재주입한다.
+    /// GlobalKeyTap과 IMK 경로가 같은 목록을 봐야 하므로 타입 상수로 둔다.
+    static let timingCriticalKeyCodes: Set<Int> = [
+        kVK_Return, kVK_ANSI_KeypadEnter,
+        kVK_Tab,
+        kVK_Home, kVK_End, kVK_PageUp, kVK_PageDown, kVK_ForwardDelete,
+        kVK_LeftArrow, kVK_RightArrow, kVK_UpArrow, kVK_DownArrow,
+    ]
+
     override init!(server: IMKServer!, delegate: Any!, client inputClient: Any!) {
         super.init(server: server, delegate: delegate, client: inputClient)
         imeLog.notice("RA1N init controller")
@@ -116,7 +126,7 @@ final class HangulInputController: IMKInputController {
             return false
         }
 
-        let binding = Preferences.shared.toggleBinding
+        let bindings = Preferences.shared.activeToggleBindings
         let isDown = KeyBinding.isModifierKeyDown(kc, in: event.modifierFlags)
         imeLog.notice("RA1N flagsChanged isDown=\(isDown)")
 
@@ -136,7 +146,8 @@ final class HangulInputController: IMKInputController {
             modTapSolo = (modDownAt?.keyCode == kc)
         } else {
             defer { modDownAt = nil; modTapSolo = false }
-            guard binding.kind == .modifierTap, binding.keyCode == kc else { return false }
+            guard bindings.contains(where: { $0.kind == .modifierTap && $0.keyCode == kc })
+            else { return false }
             guard modTapSolo, let state = modDownAt, state.keyCode == kc else { return false }
             guard Date().timeIntervalSince(state.time) < 0.4 else { return false }
             toggleMode(sender: sender)
@@ -163,11 +174,12 @@ final class HangulInputController: IMKInputController {
         }
 
         // 키 콤보 토글 바인딩 매칭. GlobalKeyTap과 동일한 KeyBinding.matchesCombo 사용.
-        let binding = Preferences.shared.toggleBinding
+        // 등록된 토글 키 중 하나만 맞아도 전환한다.
         let rawFlags = UInt(event.cgEvent?.flags.rawValue ?? UInt64(flags.rawValue))
-        if binding.matchesCombo(keyCode: keyCode,
-                                rawFlags: rawFlags,
-                                distinguishSided: Preferences.shared.distinguishSidedModifiers) {
+        let sided = Preferences.shared.distinguishSidedModifiers
+        if Preferences.shared.activeToggleBindings.contains(where: {
+            $0.matchesCombo(keyCode: keyCode, rawFlags: rawFlags, distinguishSided: sided)
+        }) {
             toggleMode(sender: sender)
             return true
         }
@@ -190,19 +202,21 @@ final class HangulInputController: IMKInputController {
             return false
         }
 
-        switch Int(keyCode) {
-        case kVK_Return, kVK_ANSI_KeypadEnter,
-             kVK_Tab,
-             kVK_Home, kVK_End, kVK_PageUp, kVK_PageDown, kVK_ForwardDelete,
-             kVK_LeftArrow, kVK_RightArrow, kVK_UpArrow, kVK_DownArrow:
+        if Self.timingCriticalKeyCodes.contains(Int(keyCode)) {
             // Terminal 등은 raw stdin으로 키를 먼저 소비해,
             // IME 커밋이 늦게 도착하면 키를 두 번 눌러야 동작하는 문제가 있음.
             // IntelliJ의 Shift+Arrow 선택 확장도 동일.
             // 선제 커밋 후 짧은 딜레이로 원본 키를 재주입.
             // 조합 중이 아니면 commitAndRepost가 false를 반환하고 자연스럽게 통과.
+            //
+            // 전역 탭이 살아 있으면 원본은 이미 interceptTimingCriticalKey에서
+            // 삼켜져 여기까지 오지 않는다. 이 분기는 입력 모니터링 권한이 없어
+            // 탭을 못 붙였을 때의 폴백 경로다.
             if commitAndRepost(event: event, sender: sender, delay: 0.03) { return true }
             return false
+        }
 
+        switch Int(keyCode) {
         case kVK_Space, kVK_Escape:
             // 타이밍에 덜 민감한 키: 조합만 닫고 이벤트는 통과.
             endComposition(sender: sender)
@@ -409,6 +423,42 @@ final class HangulInputController: IMKInputController {
                 self?.setMarker(composing, sender: sender)
             }
         }
+    }
+
+    /// GlobalKeyTap이 원본 키를 앱에 넘기기 전에 호출한다.
+    /// 조합 중인 timing-critical 키면 커밋 + 재주입을 예약하고 true를 반환하며,
+    /// 호출한 탭은 원본 이벤트를 삼킨다.
+    ///
+    /// IMK `handle()`이 true를 반환해 키를 "소비"해도, 그 규약을 지키지 않는
+    /// 클라이언트가 있다. Chromium(Electron) 계열은 IME 처리 여부와 무관하게
+    /// 원본 keyDown을 웹 뷰까지 전달하므로, 우리가 재주입한 키와 합쳐 Enter가
+    /// 두 번 처리된다(Electron 터미널에서 조합 중 Shift+Enter → 두 줄).
+    /// CGEventTap 단계에서 원본을 지우면 클라이언트 종류와 무관하게 항상 한 번만 남는다.
+    ///
+    /// 탭 콜백에서 실행되므로 여기서 insertText(IPC)를 동기로 호출하지 않는다.
+    /// 콜백이 길어지면 시스템이 이벤트 탭을 비활성화한다.
+    static func interceptTimingCriticalKey(keyCode: UInt16,
+                                           flags: NSEvent.ModifierFlags) -> Bool {
+        guard timingCriticalKeyCodes.contains(Int(keyCode)) else { return false }
+        // Cmd/Ctrl/Opt 조합은 클라이언트 자체 단축키일 수 있으므로 탭이 건드리지 않는다.
+        // 조합 중이라면 기존 IMK 경로가 그대로 커밋·재주입한다.
+        guard flags.intersection([.command, .control, .option]).isEmpty else { return false }
+        guard let controller = current,
+              let client = controller.currentClient as? IMKTextInput else { return false }
+        let composing = controller.automaton.currentComposition()
+        guard !composing.isEmpty else { return false }
+
+        // 다음 키가 남은 조합에 이어붙지 않도록 오토마톤은 즉시 비운다(로컬 상태라 IPC 없음).
+        controller.automaton.reset()
+        imeLog.notice("RA1N tap-intercept kc=\(keyCode) composing=\(composing)")
+        DispatchQueue.main.async {
+            client.insertText(composing,
+                              replacementRange: NSRange(location: NSNotFound, length: 0))
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) { [weak controller] in
+            controller?.repostKey(modifierFlags: flags, keyCode: CGKeyCode(keyCode))
+        }
+        return true
     }
 
     /// 진행 중인 조합을 즉시 커밋하고 원본 키 이벤트를 `delay` 초 후 재주입.

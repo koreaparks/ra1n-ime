@@ -140,7 +140,15 @@ private final class PrefsWindow: NSWindow {
 final class PreferencesWindowController: NSWindowController, NSWindowDelegate {
     static let shared = PreferencesWindowController()
 
-    private let recorder = KeyRecorderView(binding: Preferences.shared.toggleBinding)
+    /// 설정 창에 노출하는 토글 키 슬롯 수. 비어 있는 슬롯은 "없음"으로 표시된다.
+    private static let toggleSlotCount = 2
+
+    private let recorders: [KeyRecorderView] = {
+        let saved = Preferences.shared.toggleBindings
+        return (0..<PreferencesWindowController.toggleSlotCount).map { index in
+            KeyRecorderView(binding: index < saved.count ? saved[index] : .empty)
+        }
+    }()
     private let startModeSeg = NSSegmentedControl(labels: ["한글", "영문"],
                                                   trackingMode: .selectOne,
                                                   target: nil, action: nil)
@@ -189,15 +197,17 @@ final class PreferencesWindowController: NSWindowController, NSWindowDelegate {
         root.setCustomSpacing(16, after: titleLabel)
 
         // --- 토글 키 ---
-        root.addArrangedSubview(formLabel("한영 토글 키"))
+        root.addArrangedSubview(formLabel("한영 토글 키 (둘 다 등록하면 어느 쪽을 눌러도 전환)"))
         root.setCustomSpacing(4, after: root.arrangedSubviews.last!)
 
-        recorder.onChange = { binding in
-            Preferences.shared.toggleBinding = binding
+        for (index, rec) in recorders.enumerated() {
+            // 한 칸만 바뀌어도 전체 슬롯을 그대로 저장해야 인덱스가 밀리지 않는다.
+            rec.onChange = { [weak self] _ in self?.saveToggleBindings() }
+            rec.setContentHuggingPriority(.defaultLow, for: .horizontal)
+            root.addArrangedSubview(rec)
+            // 슬롯 사이는 좁게, 마지막 슬롯 뒤에는 섹션 간격.
+            root.setCustomSpacing(index == recorders.count - 1 ? 12 : 6, after: rec)
         }
-        recorder.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        root.addArrangedSubview(recorder)
-        root.setCustomSpacing(12, after: root.arrangedSubviews.last!)
 
         // --- 시작 모드 ---
         root.addArrangedSubview(formLabel("시작 모드"))
@@ -290,6 +300,21 @@ final class PreferencesWindowController: NSWindowController, NSWindowDelegate {
         root.addArrangedSubview(closeRow)
 
         window?.contentView = root
+        // 토글 키 슬롯 수에 따라 세로 길이가 달라지므로 내용에 맞춰 창을 잡는다.
+        window?.setContentSize(root.fittingSize)
+    }
+
+    /// 슬롯 상태를 그대로 설정에 반영. 빈 슬롯(.empty)도 자리를 지킨 채 저장된다.
+    private func saveToggleBindings() {
+        Preferences.shared.toggleBindings = recorders.map { $0.binding }
+    }
+
+    /// 저장된 바인딩을 슬롯에 다시 채운다. 슬롯 수보다 적게 저장돼 있으면 나머지는 비운다.
+    private func loadToggleRecorders() {
+        let saved = Preferences.shared.toggleBindings
+        for (index, rec) in recorders.enumerated() {
+            rec.binding = index < saved.count ? saved[index] : .empty
+        }
     }
 
     /// 번들에 새겨진 버전. 빌드 시 `VERSION` 파일과 git 커밋 수에서 주입되므로
@@ -324,7 +349,7 @@ final class PreferencesWindowController: NSWindowController, NSWindowDelegate {
     }
 
     private func loadFromPrefs() {
-        recorder.binding = Preferences.shared.toggleBinding
+        loadToggleRecorders()
         startModeSeg.selectedSegment = (Preferences.shared.startMode == .korean) ? 0 : 1
         sidedCheckbox.state = Preferences.shared.distinguishSidedModifiers ? .on : .off
         switchSelfCheckbox.state = Preferences.shared.switchToSelfOnToggle ? .on : .off
@@ -394,7 +419,7 @@ final class PreferencesWindowController: NSWindowController, NSWindowDelegate {
         Preferences.shared.distinguishSidedModifiers = (sender.state == .on)
         // displayString이 L/R 접두사를 읽어오므로,
         // 설정 변경 후 recorder 라벨을 강제 갱신.
-        recorder.binding = Preferences.shared.toggleBinding
+        loadToggleRecorders()
     }
     @objc private func switchSelfChanged(_ sender: NSButton) {
         Preferences.shared.switchToSelfOnToggle = (sender.state == .on)

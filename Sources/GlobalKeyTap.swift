@@ -23,11 +23,12 @@ final class GlobalKeyTap {
     private var tap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
 
-    /// 토글 키(예: Right ⌘)가 물리적으로 눌려 있는 동안 true.
+    /// 물리적으로 눌려 있는 토글 modifier의 키코드. 안 눌려 있으면 nil.
     /// 눌림 순간에 토글을 발동하고 flagsChanged 이벤트를 삼킨다.
     /// 키가 눌린 상태에서 다른 키가 눌리면 해당 이벤트에서 토글 키의
     /// modifier 플래그를 제거해 ⌘+A가 일반 A로 전달되게 한다.
-    private var bindingModHeld: Bool = false
+    /// 토글 키를 여러 개 등록할 수 있으므로 어느 키가 눌렸는지까지 기억한다.
+    private var heldBindingKeyCode: UInt16?
 
     @discardableResult
     func start() -> Bool {
@@ -86,16 +87,16 @@ final class GlobalKeyTap {
         }
 
         let kc = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
-        let binding = Preferences.shared.toggleBinding
-        // 토글 키가 비어 있으면 모든 이벤트를 그대로 통과.
-        guard !binding.isEmpty else { return pass }
+        // 등록된 토글 키는 전부 같은 동작을 하므로 목록 중 하나만 맞으면 발동.
+        let bindings = Preferences.shared.activeToggleBindings
+        // 토글 키가 하나도 없으면 모든 이벤트를 그대로 통과.
+        guard !bindings.isEmpty else { return pass }
         let flags = NSEvent.ModifierFlags(rawValue: UInt(event.flags.rawValue))
 
         // 복구: 포커스 변경이나 절전 등으로 modifier 해제를 놓쳤을 때
         // 플래그 상태를 보고 즉시 복구.
-        if bindingModHeld, binding.kind == .modifierTap,
-           !KeyBinding.isModifierKeyDown(binding.keyCode, in: flags) {
-            bindingModHeld = false
+        if let held = heldBindingKeyCode, !KeyBinding.isModifierKeyDown(held, in: flags) {
+            heldBindingKeyCode = nil
         }
 
         switch type {
@@ -103,22 +104,22 @@ final class GlobalKeyTap {
             guard KeyBinding.isModifierKey(kc) else { return pass }
             let isDown = KeyBinding.isModifierKeyDown(kc, in: flags)
 
-            if binding.kind == .modifierTap, binding.keyCode == kc {
+            if bindings.contains(where: { $0.kind == .modifierTap && $0.keyCode == kc }) {
                 // 눌림 순간에 토글 발동. 이후 해제까지 양쪽 이벤트를 삼켜
                 // OS가 modifier 전환을 감지하지 못하게 한다.
                 if isDown {
-                    bindingModHeld = true
+                    heldBindingKeyCode = kc
                     DispatchQueue.main.async { Self.fireToggle() }
                 } else {
-                    bindingModHeld = false
+                    heldBindingKeyCode = nil
                 }
                 return nil
             }
 
             // 토글 키가 눌린 상태에서 다른 modifier가 눌리면
             // 해당 modifier의 플래그에서 토글 키 비트를 제거.
-            if bindingModHeld, binding.kind == .modifierTap {
-                stripBindingModFlags(from: event, kc: binding.keyCode)
+            if let held = heldBindingKeyCode {
+                stripBindingModFlags(from: event, kc: held)
             }
             return pass
 
@@ -126,17 +127,31 @@ final class GlobalKeyTap {
             // Karabiner가 가끔 보내는 sentinel 키. 무시.
             if kc == 0xFFFF { return pass }
 
+            // 우리가 재주입한 이벤트는 다시 가로채지 않고 그대로 통과.
+            if event.getIntegerValueField(.eventSourceUserData) == kSyntheticTag { return pass }
+
             // 토글 modifier가 눌린 상태에서는 후속 이벤트에서
             // 해당 modifier 비트를 제거해 단축키 오동작을 막는다.
-            if bindingModHeld, binding.kind == .modifierTap {
-                stripBindingModFlags(from: event, kc: binding.keyCode)
+            if let held = heldBindingKeyCode {
+                stripBindingModFlags(from: event, kc: held)
             }
 
-            if binding.matchesCombo(keyCode: kc,
-                                    rawFlags: UInt(event.flags.rawValue),
-                                    distinguishSided: Preferences.shared.distinguishSidedModifiers) {
+            let sided = Preferences.shared.distinguishSidedModifiers
+            if bindings.contains(where: { $0.matchesCombo(keyCode: kc,
+                                                          rawFlags: UInt(event.flags.rawValue),
+                                                          distinguishSided: sided) }) {
                 DispatchQueue.main.async { Self.fireToggle() }
                 return nil  // 삼킴
+            }
+
+            // 조합 중 Enter/Tab/Home/화살표 등은 여기서 원본을 제거한다.
+            // IMK handle()에서 소비(true)해도 Chromium 계열은 원본 keyDown을
+            // 웹 뷰까지 전달해 재주입분과 합쳐 두 번 처리되기 때문.
+            // (자세한 배경은 HangulInputController.interceptTimingCriticalKey 주석)
+            // 플래그는 stripBindingModFlags 적용 후 값을 다시 읽는다.
+            let curFlags = NSEvent.ModifierFlags(rawValue: UInt(event.flags.rawValue))
+            if HangulInputController.interceptTimingCriticalKey(keyCode: kc, flags: curFlags) {
+                return nil  // 삼킴 — 커밋 후 재주입한 키만 앱에 도달
             }
             return pass
 

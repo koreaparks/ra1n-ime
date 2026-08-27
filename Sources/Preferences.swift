@@ -313,20 +313,36 @@ final class Preferences {
         set { defaults.set(newValue, forKey: "debugLogging") }
     }
 
-    var toggleBinding: KeyBinding {
+    /// 한/영 토글 키 목록. 등록된 키는 전부 같은 동작(모드 전환)을 한다.
+    /// 설정 창의 입력란과 인덱스가 1:1로 대응해야 하므로, 비어 있는 슬롯(`.empty`)도
+    /// 걸러내지 않고 자리를 지킨 채 저장한다. 매칭에는 `activeToggleBindings`를 쓴다.
+    var toggleBindings: [KeyBinding] {
         get {
+            if let data = defaults.data(forKey: "toggleBindings"),
+               let list = try? JSONDecoder().decode([KeyBinding].self, from: data) {
+                return list
+            }
+            // 토글 키가 하나뿐이던 구버전 설정에서 승격.
             if let data = defaults.data(forKey: "toggleBinding"),
                let b = try? JSONDecoder().decode(KeyBinding.self, from: data) {
-                return b
+                return [b]
             }
-            return .defaultBinding
+            return [.defaultBinding]
         }
         set {
-            if let data = try? JSONEncoder().encode(newValue) {
-                defaults.set(data, forKey: "toggleBinding")
-                NotificationCenter.default.post(name: Preferences.toggleBindingDidChange, object: nil)
+            guard let data = try? JSONEncoder().encode(newValue) else { return }
+            defaults.set(data, forKey: "toggleBindings")
+            // 구버전 입력기로 되돌아가도 첫 번째 키는 살아 있도록 단일 키도 함께 남긴다.
+            if let first = newValue.first, let firstData = try? JSONEncoder().encode(first) {
+                defaults.set(firstData, forKey: "toggleBinding")
             }
+            NotificationCenter.default.post(name: Preferences.toggleBindingDidChange, object: nil)
         }
+    }
+
+    /// 실제 키 매칭에 쓰는 목록 — 비어 있는 슬롯은 제외.
+    var activeToggleBindings: [KeyBinding] {
+        toggleBindings.filter { !$0.isEmpty }
     }
 }
 
