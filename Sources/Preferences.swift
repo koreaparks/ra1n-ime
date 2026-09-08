@@ -251,6 +251,7 @@ final class Preferences {
     static let modeDidChange         = Notification.Name("ra1nIMEModeDidChange")
     static let toggleBindingDidChange = Notification.Name("ra1nIMEToggleBindingDidChange")
     static let sidedDistinctionDidChange = Notification.Name("ra1nIMESidedDistinctionDidChange")
+    static let excludedAppsDidChange  = Notification.Name("ra1nIMEExcludedAppsDidChange")
 
     private let defaults: UserDefaults
 
@@ -343,6 +344,27 @@ final class Preferences {
     /// 실제 키 매칭에 쓰는 목록 — 비어 있는 슬롯은 제외.
     var activeToggleBindings: [KeyBinding] {
         toggleBindings.filter { !$0.isEmpty }
+    }
+
+    /// 전역 키 탭이 개입하지 않을 앱의 번들 ID 목록.
+    ///
+    /// 원격 데스크톱이나 VM처럼 키 입력을 그대로 원격/게스트 OS에 넘겨야 하는
+    /// 앱을 위한 것이다. 이 목록의 앱이 전면에 있으면 토글 키를 포함해 모든
+    /// 이벤트를 통과시킨다.
+    ///
+    /// 필요한 이유: `GlobalKeyTap`은 headInsert로 붙어 있어 대상 앱보다 먼저
+    /// 이벤트를 본다. 토글 키를 삼키면(`return nil`) 원격 클라이언트는 그 키가
+    /// 눌렸다는 사실 자체를 알 수 없다. 그래서 원격 세션에서는 한/영 전환도
+    /// 안 되고 해당 키가 원격에도 전달되지 않는 상태가 된다.
+    ///
+    /// 예: Chrome 원격 데스크톱(PWA)은 `com.google.Chrome.app.<앱ID>` 형태라
+    /// 일반 Chrome(`com.google.Chrome`)과 구분해서 제외할 수 있다.
+    var excludedBundleIDs: [String] {
+        get { defaults.stringArray(forKey: "excludedBundleIDs") ?? [] }
+        set {
+            defaults.set(newValue, forKey: "excludedBundleIDs")
+            NotificationCenter.default.post(name: Preferences.excludedAppsDidChange, object: nil)
+        }
     }
 }
 

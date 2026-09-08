@@ -137,6 +137,15 @@ private final class PrefsWindow: NSWindow {
     }
 }
 
+/// `.toolbar` 스타일의 NSTabViewController는 선택된 탭 이름으로 창 제목을 덮어쓴다.
+/// Finder 설정처럼 창 제목은 앱 이름으로 고정하고 싶으므로 무시한다.
+private final class PrefsTabController: NSTabViewController {
+    override var title: String? {
+        get { "ra1n IME 환경설정" }
+        set { }
+    }
+}
+
 final class PreferencesWindowController: NSWindowController, NSWindowDelegate {
     static let shared = PreferencesWindowController()
 
@@ -163,6 +172,12 @@ final class PreferencesWindowController: NSWindowController, NSWindowDelegate {
     private let rememberModePerAppCheckbox = NSButton(
         checkboxWithTitle: "앱별 입력 모드 기억하기 (A앱 영문, B앱 한글 자동 전환)",
         target: nil, action: nil)
+    /// 제외 앱 목록을 행 단위로 그리는 컨테이너. 항목이 몇 개 안 되므로
+    /// NSTableView 대신 스택뷰를 매번 다시 구성한다.
+    private let excludedListStack = NSStackView()
+    /// 목록 길이에 따라 탭 높이를 다시 알려주기 위한 참조.
+    /// 탭 아이템이 강하게 들고 있으므로 weak로 충분하다.
+    private weak var excludedPaneController: NSViewController?
     private let debugCheckbox = NSButton(checkboxWithTitle: "디버그 로그",
                                          target: nil, action: nil)
     private let debugViewBtn = NSButton(title: "로그 보기", target: nil, action: nil)
@@ -181,127 +196,166 @@ final class PreferencesWindowController: NSWindowController, NSWindowDelegate {
         loadFromPrefs()
     }
 
+    /// Finder 설정처럼 상단 툴바 탭으로 큰 갈래를 나눈다.
+    /// 탭 전환과 그에 따른 창 크기 조정은 NSTabViewController(.toolbar)가 맡는다.
     private func buildUI() {
-        let root = NSStackView()
-        root.orientation = .vertical
-        root.alignment = .leading
-        root.spacing = 0
-        root.edgeInsets = NSEdgeInsets(top: 16, left: 16, bottom: 16, right: 16)
-        root.translatesAutoresizingMaskIntoConstraints = false
+        let tabs = PrefsTabController()
+        tabs.tabStyle = .toolbar
 
-        // 제목
-        let titleLabel = NSTextField(labelWithString: "ra1n IME 설정")
-        titleLabel.font = NSFont.systemFont(ofSize: 15, weight: .semibold)
-        titleLabel.textColor = .labelColor
-        root.addArrangedSubview(titleLabel)
-        root.setCustomSpacing(16, after: titleLabel)
+        tabs.addTabViewItem(pane("일반", symbol: "gearshape", content: generalPane()))
+        tabs.addTabViewItem(pane("토글 키", symbol: "keyboard", content: toggleKeyPane()))
 
-        // --- 토글 키 ---
-        root.addArrangedSubview(formLabel("한영 토글 키 (둘 다 등록하면 어느 쪽을 눌러도 전환)"))
-        root.setCustomSpacing(4, after: root.arrangedSubviews.last!)
+        // 제외 앱 탭은 목록 길이에 따라 높이가 변하므로 컨트롤러를 들고 있다가
+        // 목록을 다시 그릴 때 preferredContentSize를 갱신한다.
+        let excluded = pane("제외 앱", symbol: "hand.raised", content: excludedPane())
+        excludedPaneController = excluded.viewController
+        tabs.addTabViewItem(excluded)
 
-        for (index, rec) in recorders.enumerated() {
-            // 한 칸만 바뀌어도 전체 슬롯을 그대로 저장해야 인덱스가 밀리지 않는다.
-            rec.onChange = { [weak self] _ in self?.saveToggleBindings() }
-            rec.setContentHuggingPriority(.defaultLow, for: .horizontal)
-            root.addArrangedSubview(rec)
-            // 슬롯 사이는 좁게, 마지막 슬롯 뒤에는 섹션 간격.
-            root.setCustomSpacing(index == recorders.count - 1 ? 12 : 6, after: rec)
-        }
+        tabs.addTabViewItem(pane("고급", symbol: "wrench.and.screwdriver", content: advancedPane()))
 
-        // --- 시작 모드 ---
-        root.addArrangedSubview(formLabel("시작 모드"))
-        root.setCustomSpacing(4, after: root.arrangedSubviews.last!)
+        window?.contentViewController = tabs
+        // NSTabViewController가 붙인 툴바를 설정 창 스타일(아이콘+라벨 중앙 정렬)로.
+        window?.toolbarStyle = .preference
+    }
 
+    /// 스택뷰를 탭 하나로 감싼다. 컨테이너를 한 겹 두는 이유는
+    /// NSViewController.view가 상위에서 프레임으로 관리되기 때문이다.
+    /// 스택뷰를 그대로 view로 쓰면 edgeInsets와 오토레이아웃이 충돌한다.
+    private func pane(_ title: String, symbol: String, content: NSStackView) -> NSTabViewItem {
+        content.orientation = .vertical
+        content.alignment = .leading
+        content.spacing = 4
+        content.edgeInsets = NSEdgeInsets(top: 20, left: 20, bottom: 20, right: 20)
+        content.translatesAutoresizingMaskIntoConstraints = false
+
+        let container = NSView()
+        container.addSubview(content)
+        NSLayoutConstraint.activate([
+            content.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            content.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            content.topAnchor.constraint(equalTo: container.topAnchor),
+            content.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+            // 탭마다 폭이 달라 전환할 때 창이 출렁이지 않도록 최소 폭을 맞춘다.
+            content.widthAnchor.constraint(greaterThanOrEqualToConstant: 420)
+        ])
+
+        let vc = NSViewController()
+        vc.view = container
+        vc.title = title
+
+        let item = NSTabViewItem(viewController: vc)
+        item.label = title
+        item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: title)
+        return item
+    }
+
+    /// 섹션 제목 + 아래 간격.
+    private func section(_ stack: NSStackView, _ title: String) {
+        let label = formLabel(title)
+        stack.addArrangedSubview(label)
+        stack.setCustomSpacing(6, after: label)
+    }
+
+    // MARK: - 탭별 내용
+
+    private func generalPane() -> NSStackView {
+        let s = NSStackView()
+
+        section(s, "시작 모드")
         startModeSeg.target = self
         startModeSeg.action = #selector(startModeChanged(_:))
-        root.addArrangedSubview(startModeSeg)
-        root.setCustomSpacing(16, after: root.arrangedSubviews.last!)
+        s.addArrangedSubview(startModeSeg)
+        s.setCustomSpacing(20, after: startModeSeg)
 
-        // --- 구분선 ---
-        root.addArrangedSubview(divider())
-        root.setCustomSpacing(16, after: root.arrangedSubviews.last!)
-
-        // --- 옵션 ---
-        root.addArrangedSubview(formLabel("옵션"))
-        root.setCustomSpacing(8, after: root.arrangedSubviews.last!)
-
-        sidedCheckbox.target = self
-        sidedCheckbox.action = #selector(sidedDistinctionChanged(_:))
+        section(s, "입력기 전환")
         switchSelfCheckbox.target = self
         switchSelfCheckbox.action = #selector(switchSelfChanged(_:))
         activateKoreanCheckbox.target = self
         activateKoreanCheckbox.action = #selector(activateKoreanChanged(_:))
         rememberModePerAppCheckbox.target = self
         rememberModePerAppCheckbox.action = #selector(rememberModePerAppChanged(_:))
+        s.addArrangedSubview(switchSelfCheckbox)
+        s.addArrangedSubview(activateKoreanCheckbox)
+        s.addArrangedSubview(rememberModePerAppCheckbox)
+        s.setCustomSpacing(20, after: rememberModePerAppCheckbox)
 
-        root.addArrangedSubview(sidedCheckbox)
-        root.addArrangedSubview(switchSelfCheckbox)
-        root.addArrangedSubview(activateKoreanCheckbox)
-        root.addArrangedSubview(rememberModePerAppCheckbox)
-        root.setCustomSpacing(16, after: root.arrangedSubviews.last!)
+        // 별도 "정보" 창 없이 여기서 버전을 확인한다.
+        s.addArrangedSubview(versionLabel())
+        return s
+    }
 
-        // --- 구분선 ---
-        root.addArrangedSubview(divider())
-        root.setCustomSpacing(16, after: root.arrangedSubviews.last!)
+    private func toggleKeyPane() -> NSStackView {
+        let s = NSStackView()
 
-        // --- 권한 ---
-        root.addArrangedSubview(formLabel("권한"))
-        root.setCustomSpacing(8, after: root.arrangedSubviews.last!)
+        section(s, "한영 토글 키 (둘 다 등록하면 어느 쪽을 눌러도 전환)")
+        for (index, rec) in recorders.enumerated() {
+            // 한 칸만 바뀌어도 전체 슬롯을 그대로 저장해야 인덱스가 밀리지 않는다.
+            rec.onChange = { [weak self] _ in self?.saveToggleBindings() }
+            rec.setContentHuggingPriority(.defaultLow, for: .horizontal)
+            s.addArrangedSubview(rec)
+            // 슬롯 사이는 좁게, 마지막 슬롯 뒤에는 섹션 간격.
+            s.setCustomSpacing(index == recorders.count - 1 ? 20 : 6, after: rec)
+        }
 
+        section(s, "옵션")
+        sidedCheckbox.target = self
+        sidedCheckbox.action = #selector(sidedDistinctionChanged(_:))
+        s.addArrangedSubview(sidedCheckbox)
+        return s
+    }
+
+    private func excludedPane() -> NSStackView {
+        let s = NSStackView()
+
+        section(s, "토글 키를 가로채지 않을 앱")
+
+        let hint = NSTextField(wrappingLabelWithString:
+            "원격 데스크톱·가상머신처럼 키를 그대로 전달해야 하는 앱을 등록하세요. "
+            + "등록한 앱이 전면에 있으면 토글 키가 원격/게스트 OS로 넘어가고, ra1n IME는 개입하지 않습니다.")
+        hint.font = NSFont.systemFont(ofSize: 11)
+        hint.textColor = .tertiaryLabelColor
+        hint.preferredMaxLayoutWidth = 380
+        s.addArrangedSubview(hint)
+        s.setCustomSpacing(10, after: hint)
+
+        excludedListStack.orientation = .vertical
+        excludedListStack.alignment = .leading
+        excludedListStack.spacing = 4
+        s.addArrangedSubview(excludedListStack)
+        s.setCustomSpacing(10, after: excludedListStack)
+
+        let addBtn = button("앱 추가…", #selector(addExcludedApp(_:)))
+        addBtn.controlSize = .small
+        addBtn.toolTip = "현재 실행 중인 앱 중에서 고릅니다."
+        s.addArrangedSubview(addBtn)
+        return s
+    }
+
+    private func advancedPane() -> NSStackView {
+        let s = NSStackView()
+
+        section(s, "권한")
         let permRow = NSStackView()
         permRow.orientation = .horizontal
         permRow.spacing = 8
         permRow.addArrangedSubview(button("입력 모니터링", #selector(openInputMonitoring)))
         permRow.addArrangedSubview(button("손쉬운 사용", #selector(openAccessibility)))
-        root.addArrangedSubview(permRow)
-        root.setCustomSpacing(16, after: root.arrangedSubviews.last!)
+        s.addArrangedSubview(permRow)
+        s.setCustomSpacing(20, after: permRow)
 
-        // --- 구분선 ---
-        root.addArrangedSubview(divider())
-        root.setCustomSpacing(16, after: root.arrangedSubviews.last!)
-
-        // --- 디버그 ---
-        root.addArrangedSubview(formLabel("디버그"))
-        root.setCustomSpacing(8, after: root.arrangedSubviews.last!)
-
+        section(s, "디버그")
         debugCheckbox.target = self
         debugCheckbox.action = #selector(debugLoggingChanged(_:))
         debugViewBtn.target = self
         debugViewBtn.action = #selector(viewDebugLog(_:))
         debugViewBtn.bezelStyle = .rounded
         debugViewBtn.controlSize = .small
-        debugViewBtn.toolTip = "터미널에서 실시간 로그 스트림을 엽니다. 상세 로그를 보려면 위의 '디버그 로그'를 켜세요."
+        debugViewBtn.toolTip = "터미널에서 실시간 로그 스트림을 엽니다. 상세 로그를 보려면 '디버그 로그'를 켜세요."
 
-        let debugHeader = NSStackView()
-        debugHeader.orientation = .horizontal
-        debugHeader.alignment = .centerY
-        debugHeader.spacing = 8
-        debugHeader.addArrangedSubview(debugCheckbox)
-        let spacer = NSView()
-        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        debugHeader.addArrangedSubview(spacer)
-        debugHeader.addArrangedSubview(debugViewBtn)
-        root.addArrangedSubview(debugHeader)
-        root.setCustomSpacing(16, after: root.arrangedSubviews.last!)
-
-        // 닫기 — 왼쪽에 버전을 함께 둔다. 별도 "정보" 창 없이 여기서 확인.
-        let closeRow = NSStackView()
-        closeRow.orientation = .horizontal
-        closeRow.alignment = .centerY
-        closeRow.addArrangedSubview(versionLabel())
-        let flex = NSView()
-        flex.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        closeRow.addArrangedSubview(flex)
-        let closeBtn = NSButton(title: "닫기", target: self, action: #selector(closeWindow))
-        closeBtn.keyEquivalent = "\r"
-        closeBtn.bezelStyle = .rounded
-        closeRow.addArrangedSubview(closeBtn)
-        root.addArrangedSubview(closeRow)
-
-        window?.contentView = root
-        // 토글 키 슬롯 수에 따라 세로 길이가 달라지므로 내용에 맞춰 창을 잡는다.
-        window?.setContentSize(root.fittingSize)
+        s.addArrangedSubview(debugCheckbox)
+        s.setCustomSpacing(8, after: debugCheckbox)
+        s.addArrangedSubview(debugViewBtn)
+        return s
     }
 
     /// 슬롯 상태를 그대로 설정에 반영. 빈 슬롯(.empty)도 자리를 지킨 채 저장된다.
@@ -337,11 +391,6 @@ final class PreferencesWindowController: NSWindowController, NSWindowDelegate {
         return label
     }
 
-    private func divider() -> NSBox {
-        let box = NSBox()
-        box.boxType = .separator
-        return box
-    }
     private func button(_ title: String, _ action: Selector) -> NSButton {
         let b = NSButton(title: title, target: self, action: action)
         b.bezelStyle = .rounded
@@ -356,6 +405,137 @@ final class PreferencesWindowController: NSWindowController, NSWindowDelegate {
         activateKoreanCheckbox.state = Preferences.shared.activateInKorean ? .on : .off
         rememberModePerAppCheckbox.state = Preferences.shared.rememberModePerApp ? .on : .off
         debugCheckbox.state = Preferences.shared.debugLogging ? .on : .off
+        rebuildExcludedList()
+    }
+
+    // MARK: - 제외 앱 목록
+
+    /// 저장된 목록으로 행을 다시 그린다. 행 수에 따라 창 높이가 달라지므로
+    /// 마지막에 창 크기를 내용에 맞춰 다시 잡는다.
+    private func rebuildExcludedList() {
+        for view in excludedListStack.arrangedSubviews {
+            excludedListStack.removeArrangedSubview(view)
+            view.removeFromSuperview()
+        }
+
+        let ids = Preferences.shared.excludedBundleIDs
+        if ids.isEmpty {
+            let empty = NSTextField(labelWithString: "등록된 앱 없음")
+            empty.font = NSFont.systemFont(ofSize: 11)
+            empty.textColor = .tertiaryLabelColor
+            excludedListStack.addArrangedSubview(empty)
+        } else {
+            for id in ids {
+                excludedListStack.addArrangedSubview(excludedRow(for: id))
+            }
+        }
+
+        // 행 수가 바뀌면 탭 높이도 달라진다. NSTabViewController가
+        // 창 크기를 다시 잡도록 선호 크기를 갱신한다.
+        if let vc = excludedPaneController {
+            vc.preferredContentSize = vc.view.fittingSize
+        }
+    }
+
+    private func excludedRow(for bundleID: String) -> NSView {
+        let row = NSStackView()
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 6
+
+        if let icon = appIcon(for: bundleID) {
+            let iconView = NSImageView(image: icon)
+            iconView.imageScaling = .scaleProportionallyDown
+            iconView.translatesAutoresizingMaskIntoConstraints = false
+            NSLayoutConstraint.activate([
+                iconView.widthAnchor.constraint(equalToConstant: 16),
+                iconView.heightAnchor.constraint(equalToConstant: 16)
+            ])
+            row.addArrangedSubview(iconView)
+        }
+
+        let name = NSTextField(labelWithString: appName(for: bundleID))
+        name.font = NSFont.systemFont(ofSize: 12)
+        // 같은 이름의 앱(예: Chrome 앱 여러 개)을 구분할 수 있도록 번들 ID를 툴팁에.
+        name.toolTip = bundleID
+        row.addArrangedSubview(name)
+
+        let removeBtn = NSButton(title: "제거", target: self, action: #selector(removeExcludedApp(_:)))
+        removeBtn.bezelStyle = .rounded
+        removeBtn.controlSize = .small
+        removeBtn.identifier = NSUserInterfaceItemIdentifier(bundleID)
+        row.addArrangedSubview(removeBtn)
+
+        return row
+    }
+
+    /// 설치되어 있지 않으면(제거된 앱 등) 번들 ID를 그대로 보여준다.
+    private func appName(for bundleID: String) -> String {
+        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else {
+            return bundleID
+        }
+        return FileManager.default.displayName(atPath: url.path)
+    }
+
+    private func appIcon(for bundleID: String) -> NSImage? {
+        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else {
+            return nil
+        }
+        let icon = NSWorkspace.shared.icon(forFile: url.path)
+        icon.size = NSSize(width: 16, height: 16)
+        return icon
+    }
+
+    /// 실행 중인 앱을 메뉴로 띄워 고르게 한다. 파일 선택 방식보다
+    /// 원격 데스크톱 창을 띄워둔 채로 바로 등록하기 편하다.
+    @objc private func addExcludedApp(_ sender: NSButton) {
+        let already = Set(Preferences.shared.excludedBundleIDs)
+        let candidates = NSWorkspace.shared.runningApplications
+            .filter { $0.activationPolicy == .regular }
+            .compactMap { app -> (String, String)? in
+                guard let id = app.bundleIdentifier,
+                      id != Bundle.main.bundleIdentifier,
+                      !already.contains(id) else { return nil }
+                return (id, app.localizedName ?? id)
+            }
+            .sorted { $0.1.localizedStandardCompare($1.1) == .orderedAscending }
+
+        let menu = NSMenu()
+        if candidates.isEmpty {
+            let item = NSMenuItem(title: "추가할 수 있는 앱 없음", action: nil, keyEquivalent: "")
+            item.isEnabled = false
+            menu.addItem(item)
+        } else {
+            for (id, name) in candidates {
+                let item = NSMenuItem(title: name,
+                                      action: #selector(pickExcludedApp(_:)),
+                                      keyEquivalent: "")
+                item.target = self
+                item.representedObject = id
+                item.toolTip = id
+                item.image = appIcon(for: id)
+                menu.addItem(item)
+            }
+        }
+        menu.popUp(positioning: nil,
+                   at: NSPoint(x: 0, y: sender.bounds.height + 4),
+                   in: sender)
+    }
+
+    @objc private func pickExcludedApp(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String else { return }
+        var ids = Preferences.shared.excludedBundleIDs
+        guard !ids.contains(id) else { return }
+        ids.append(id)
+        Preferences.shared.excludedBundleIDs = ids
+        rebuildExcludedList()
+    }
+
+    @objc private func removeExcludedApp(_ sender: NSButton) {
+        guard let id = sender.identifier?.rawValue else { return }
+        Preferences.shared.excludedBundleIDs =
+            Preferences.shared.excludedBundleIDs.filter { $0 != id }
+        rebuildExcludedList()
     }
 
     func show() {
@@ -481,5 +661,4 @@ final class PreferencesWindowController: NSWindowController, NSWindowDelegate {
     @objc private func openAccessibility() {
         NSWorkspace.shared.open(SystemSettingsURL.accessibility)
     }
-    @objc private func closeWindow() { window?.performClose(nil) }
 }

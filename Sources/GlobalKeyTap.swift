@@ -30,6 +30,17 @@ final class GlobalKeyTap {
     /// 토글 키를 여러 개 등록할 수 있으므로 어느 키가 눌렸는지까지 기억한다.
     private var heldBindingKeyCode: UInt16?
 
+    /// 현재 전면 앱이 제외 목록에 있는지. handle()은 이 값만 읽는다.
+    ///
+    /// 이벤트 콜백에서 `NSWorkspace.frontmostApplication`을 직접 조회하면
+    /// 키 입력마다 프로세스 간 통신이 일어나 콜백이 느려지고, 결국 탭이
+    /// `tapDisabledByTimeout`으로 죽는다. 앱 전환·설정 변경 시점에만
+    /// 다시 계산해 Bool 하나로 들고 있는다.
+    private var frontAppExcluded: Bool = false
+    private var frontAppBundleID: String?
+    private var appObserver: NSObjectProtocol?
+    private var prefsObserver: NSObjectProtocol?
+
     @discardableResult
     func start() -> Bool {
         let mask: CGEventMask =
@@ -58,9 +69,15 @@ final class GlobalKeyTap {
         self.runLoopSource = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, machPort, 0)
         CFRunLoopAddSource(CFRunLoopGetCurrent(), runLoopSource, .commonModes)
         CGEvent.tapEnable(tap: machPort, enable: true)
+        startWatchingFrontmostApp()
         DebugLogger.shared.event(
             "GlobalKeyTap 설치됨 (session level, pid=\(ProcessInfo.processInfo.processIdentifier))")
         return true
+    }
+
+    deinit {
+        if let o = appObserver { NSWorkspace.shared.notificationCenter.removeObserver(o) }
+        if let o = prefsObserver { NotificationCenter.default.removeObserver(o) }
     }
 
     /// 실행 시점에 입력 모니터링 권한이 없어 탭 생성이 실패했을 수 있다.
@@ -74,6 +91,50 @@ final class GlobalKeyTap {
         }
     }
 
+    // MARK: - 제외 앱 추적
+
+    /// 전면 앱 변화와 제외 목록 변경을 구독해 `frontAppExcluded`를 갱신한다.
+    /// 탭 콜백과 이 알림들은 모두 메인 런루프에서 처리되므로 별도 동기화가 필요 없다.
+    private func startWatchingFrontmostApp() {
+        guard appObserver == nil else { return }
+
+        appObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil, queue: .main
+        ) { [weak self] note in
+            let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            self?.updateFrontApp(app?.bundleIdentifier)
+        }
+
+        prefsObserver = NotificationCenter.default.addObserver(
+            forName: Preferences.excludedAppsDidChange,
+            object: nil, queue: .main
+        ) { [weak self] _ in
+            guard let self else { return }
+            self.updateFrontApp(self.frontAppBundleID, force: true)
+        }
+
+        updateFrontApp(NSWorkspace.shared.frontmostApplication?.bundleIdentifier, force: true)
+    }
+
+    /// `force`는 번들 ID가 그대로여도 재계산이 필요한 경우(설정 변경)에 쓴다.
+    private func updateFrontApp(_ bundleID: String?, force: Bool = false) {
+        if !force, bundleID == frontAppBundleID { return }
+        frontAppBundleID = bundleID
+
+        let excluded = bundleID.map { Preferences.shared.excludedBundleIDs.contains($0) } ?? false
+        guard excluded != frontAppExcluded else { return }
+        frontAppExcluded = excluded
+
+        // 제외 상태가 바뀌는 순간 눌림 추적을 리셋한다. 제외 구간에서는
+        // flagsChanged를 보지 않으므로 modifier 해제를 놓칠 수 있고,
+        // 그 상태가 남으면 복귀 후 엉뚱한 이벤트에서 플래그가 제거된다.
+        heldBindingKeyCode = nil
+
+        DebugLogger.shared.event(
+            "GlobalKeyTap 제외 앱 \(excluded ? "진입" : "이탈"): \(bundleID ?? "?")")
+    }
+
     // MARK: - Event handling
 
     private func handle(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
@@ -85,6 +146,10 @@ final class GlobalKeyTap {
             if let tap = tap { CGEvent.tapEnable(tap: tap, enable: true) }
             return pass
         }
+
+        // 제외 앱(원격 데스크톱·VM 등)이 전면이면 아무 것도 건드리지 않는다.
+        // 토글 키까지 그대로 흘려보내야 원격/게스트 OS가 그 키를 받을 수 있다.
+        if frontAppExcluded { return pass }
 
         let kc = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
         // 등록된 토글 키는 전부 같은 동작을 하므로 목록 중 하나만 맞으면 발동.
