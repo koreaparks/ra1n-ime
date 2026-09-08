@@ -26,11 +26,11 @@ final class ClickMonitor {
             guard let controller = HangulInputController.current else {
                 return Unmanaged.passUnretained(event)
             }
-            DebugLogger.shared.notice("ClickMonitor fire type=\(type.rawValue)")
+            DebugLogger.shared.mouse("ClickMonitor fire type=\(type.rawValue)")
             // insertText를 탭 콜백 안에서 동기 호출하면 포커스 변경 중인 클라이언트와
             // 재진입 위험이 있으므로, 다음 메인 루프 턴으로 비동기 처리.
             DispatchQueue.main.async {
-                controller.commitCurrent()
+                controller.commitCurrent(fromMouse: true)
             }
             return Unmanaged.passUnretained(event)
         }

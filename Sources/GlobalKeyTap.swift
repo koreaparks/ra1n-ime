@@ -30,13 +30,13 @@ final class GlobalKeyTap {
     /// 토글 키를 여러 개 등록할 수 있으므로 어느 키가 눌렸는지까지 기억한다.
     private var heldBindingKeyCode: UInt16?
 
-    /// 현재 전면 앱이 제외 목록에 있는지. handle()은 이 값만 읽는다.
+    /// 현재 전면 앱에 적용할 동작. handle()은 이 값만 읽는다.
     ///
     /// 이벤트 콜백에서 `NSWorkspace.frontmostApplication`을 직접 조회하면
     /// 키 입력마다 프로세스 간 통신이 일어나 콜백이 느려지고, 결국 탭이
     /// `tapDisabledByTimeout`으로 죽는다. 앱 전환·설정 변경 시점에만
-    /// 다시 계산해 Bool 하나로 들고 있는다.
-    private var frontAppExcluded: Bool = false
+    /// 다시 계산해 값 하나로 들고 있는다.
+    private var frontAppMode: AppKeyMode = .normal
     private var frontAppBundleID: String?
     private var appObserver: NSObjectProtocol?
     private var prefsObserver: NSObjectProtocol?
@@ -122,17 +122,17 @@ final class GlobalKeyTap {
         if !force, bundleID == frontAppBundleID { return }
         frontAppBundleID = bundleID
 
-        let excluded = bundleID.map { Preferences.shared.excludedBundleIDs.contains($0) } ?? false
-        guard excluded != frontAppExcluded else { return }
-        frontAppExcluded = excluded
+        let mode = bundleID.map { Preferences.shared.appKeyMode($0) } ?? .normal
+        guard mode != frontAppMode else { return }
+        frontAppMode = mode
 
-        // 제외 상태가 바뀌는 순간 눌림 추적을 리셋한다. 제외 구간에서는
-        // flagsChanged를 보지 않으므로 modifier 해제를 놓칠 수 있고,
-        // 그 상태가 남으면 복귀 후 엉뚱한 이벤트에서 플래그가 제거된다.
+        // 모드가 바뀌는 순간 눌림 추적을 리셋한다. 통과 구간에서는 modifier
+        // 해제를 놓칠 수 있고, 그 상태가 남으면 복귀 후 엉뚱한 이벤트에서
+        // 플래그가 제거된다.
         heldBindingKeyCode = nil
 
         DebugLogger.shared.event(
-            "GlobalKeyTap 제외 앱 \(excluded ? "진입" : "이탈"): \(bundleID ?? "?")")
+            "GlobalKeyTap 앱 모드 \(mode): \(bundleID ?? "?")")
     }
 
     // MARK: - Event handling
@@ -149,14 +149,39 @@ final class GlobalKeyTap {
 
         // 제외 앱(원격 데스크톱·VM 등)이 전면이면 아무 것도 건드리지 않는다.
         // 토글 키까지 그대로 흘려보내야 원격/게스트 OS가 그 키를 받을 수 있다.
-        if frontAppExcluded { return pass }
+        if frontAppMode == .passthrough { return pass }
 
         let kc = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
+
+        // 원격 데스크톱 호스트처럼 CGEventPost로 합성한 이벤트는 물리 키보드와
+        // 타입·플래그가 다를 수 있다(모디파이어가 flagsChanged가 아니라 keyDown으로
+        // 오거나, device 비트 없이 generic 비트만 실리는 등). 토글 키가 먹지 않는
+        // 상황을 사후에 구분할 수 있도록 modifier 관련 이벤트만 남긴다.
+        // 주입한 프로세스 pid를 함께 남겨 물리 키보드와 합성 입력을 구분한다.
+        // debugLogging이 꺼져 있으면 문자열 생성 비용조차 들지 않는다.
+        if type == .flagsChanged || KeyBinding.isModifierKey(kc) {
+            DebugLogger.shared.notice(String(
+                format: "tap type=%d kc=0x%02X flags=0x%llX srcPid=%lld",
+                type.rawValue, Int(kc), event.flags.rawValue,
+                event.getIntegerValueField(.eventSourceUnixProcessID)))
+        }
+
         // 등록된 토글 키는 전부 같은 동작을 하므로 목록 중 하나만 맞으면 발동.
         let bindings = Preferences.shared.activeToggleBindings
         // 토글 키가 하나도 없으면 모든 이벤트를 그대로 통과.
         guard !bindings.isEmpty else { return pass }
         let flags = NSEvent.ModifierFlags(rawValue: UInt(event.flags.rawValue))
+
+        // "키 통과" 앱: 한/영은 전환하되 이벤트는 손대지 않는다.
+        // 플래그를 그대로 둬야 원격/게스트 OS가 같은 키를 온전히 받는다.
+        // 눌림 추적(heldBindingKeyCode)도 하지 않는다 — 삼키는 것이 없으므로
+        // 뒤따르는 이벤트에서 플래그를 제거할 이유가 없다.
+        if frontAppMode == .toggleAndPass {
+            if fires(bindings, type: type, keyCode: kc, event: event) {
+                DispatchQueue.main.async { Self.fireToggle() }
+            }
+            return pass
+        }
 
         // 복구: 포커스 변경이나 절전 등으로 modifier 해제를 놓쳤을 때
         // 플래그 상태를 보고 즉시 복구.
@@ -222,6 +247,34 @@ final class GlobalKeyTap {
 
         default:
             return pass
+        }
+    }
+
+    /// 이 이벤트가 토글을 발동시키는지. "키 통과" 경로에서만 쓴다.
+    /// 일반 경로는 삼킴 여부까지 함께 결정해야 해서 분기 안에서 직접 판단한다.
+    private func fires(_ bindings: [KeyBinding],
+                       type: CGEventType,
+                       keyCode kc: UInt16,
+                       event: CGEvent) -> Bool {
+        let flags = NSEvent.ModifierFlags(rawValue: UInt(event.flags.rawValue))
+        switch type {
+        case .flagsChanged:
+            // 눌리는 순간에만 발동. 뗄 때 또 발동하면 두 번 전환된다.
+            guard KeyBinding.isModifierKey(kc),
+                  KeyBinding.isModifierKeyDown(kc, in: flags) else { return false }
+            return bindings.contains { $0.kind == .modifierTap && $0.keyCode == kc }
+        case .keyDown:
+            guard kc != 0xFFFF,
+                  event.getIntegerValueField(.eventSourceUserData) != kSyntheticTag
+            else { return false }
+            let sided = Preferences.shared.distinguishSidedModifiers
+            return bindings.contains {
+                $0.matchesCombo(keyCode: kc,
+                                rawFlags: UInt(event.flags.rawValue),
+                                distinguishSided: sided)
+            }
+        default:
+            return false
         }
     }
 

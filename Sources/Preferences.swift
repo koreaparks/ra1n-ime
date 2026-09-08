@@ -1,6 +1,18 @@
 import Cocoa
 import Carbon
 
+/// 특정 앱이 전면일 때 전역 키 탭이 취할 동작.
+enum AppKeyMode {
+    /// 평소대로 — 토글 키를 가로채고(삼키고) 한/영을 전환한다.
+    case normal
+    /// 가로채지 않고 그대로 흘려보낸다. 한/영 전환도 하지 않는다.
+    /// 원격 세션에서 원격 OS의 IME로 전환할 때 쓴다.
+    case passthrough
+    /// 한/영을 전환하면서 이벤트도 그대로 흘려보낸다.
+    /// 로컬과 원격 양쪽이 함께 전환된다.
+    case toggleAndPass
+}
+
 enum InputMode: String, CaseIterable {
     case korean, english
 }
@@ -66,20 +78,25 @@ extension KeyBinding {
 
     /// 해당 modifier keyCode가 flags에서 현재 눌려 있는지 확인.
     /// device-specific 비트를 사용해 좌/우 구분.
+    ///
+    /// 원격 데스크톱 호스트처럼 CGEventPost로 합성한 이벤트는 generic 비트
+    /// (예: ⌘ 0x100000)만 싣고 좌/우 device 비트를 채우지 않는 경우가 있다.
+    /// 그러면 키코드가 맞아 바인딩에는 걸리는데 "안 눌림"으로 판정되어,
+    /// 토글은 발동하지 않으면서 이벤트만 삼켜진다(= 아무 반응 없음).
+    ///
+    /// 그래서 같은 그룹의 device 비트가 양쪽 다 없을 때만 generic 비트로
+    /// 판정한다. 물리 키보드는 device 비트를 항상 채우므로 좌/우 구분은
+    /// 그대로 지켜진다 — L⌘을 눌러도 R⌘ 바인딩이 발동하지 않는다.
     static func isModifierKeyDown(_ kc: UInt16, in flags: NSEvent.ModifierFlags) -> Bool {
-        let raw = flags.rawValue
-        switch kc {
-        case 0x36: return (raw & 0x0010) != 0  // R-Cmd
-        case 0x37: return (raw & 0x0008) != 0  // L-Cmd
-        case 0x38: return (raw & 0x0002) != 0  // L-Shift
-        case 0x3C: return (raw & 0x0004) != 0  // R-Shift
-        case 0x3A: return (raw & 0x0020) != 0  // L-Option
-        case 0x3D: return (raw & 0x0040) != 0  // R-Option
-        case 0x3B: return (raw & 0x0001) != 0  // L-Control
-        case 0x3E: return (raw & 0x2000) != 0  // R-Control
-        case 0x39: return flags.contains(.capsLock)
-        default:   return false
-        }
+        if kc == 0x39 { return flags.contains(.capsLock) }
+
+        let (dev, otherDev, gen) = modifierFlagBits(kc)
+        guard dev != 0 else { return false }
+
+        let raw = UInt64(flags.rawValue)
+        if (raw & dev) != 0 { return true }
+        // 반대쪽 device 비트가 서 있으면 그쪽 키의 이벤트이므로 폴백을 적용하지 않는다.
+        return (raw & otherDev) == 0 && (raw & gen) != 0
     }
 
     /// modifier 키의 플래그 비트 3종을 반환:
@@ -262,8 +279,11 @@ final class Preferences {
         self.defaults.register(defaults: [
             "switchToSelfOnToggle": true,
             "activateInKorean": true,
-            "rememberModePerApp": false
+            "rememberModePerApp": false,
+            "includeMouseLogs": true,
+            "includeFocusLogs": true
         ])
+        seedPassthroughIfNeeded()
     }
 
     var startMode: InputMode {
@@ -314,6 +334,21 @@ final class Preferences {
         set { defaults.set(newValue, forKey: "debugLogging") }
     }
 
+    /// true면 마우스 클릭 관련 로그도 남긴다. 기본 on.
+    /// 클릭마다 찍혀 양이 많으므로 `debugLogging`과 별도로 끌 수 있게 두었다.
+    /// `debugLogging`이 꺼져 있으면 이 값과 무관하게 아무 것도 남지 않는다.
+    var includeMouseLogs: Bool {
+        get { defaults.bool(forKey: "includeMouseLogs") }
+        set { defaults.set(newValue, forKey: "includeMouseLogs") }
+    }
+
+    /// true면 앱/창 전환(activateServer·deactivateServer) 로그도 남긴다. 기본 on.
+    /// 창을 옮길 때마다 찍혀 양이 많으므로 `debugLogging`과 별도로 끌 수 있게 두었다.
+    var includeFocusLogs: Bool {
+        get { defaults.bool(forKey: "includeFocusLogs") }
+        set { defaults.set(newValue, forKey: "includeFocusLogs") }
+    }
+
     /// 한/영 토글 키 목록. 등록된 키는 전부 같은 동작(모드 전환)을 한다.
     /// 설정 창의 입력란과 인덱스가 1:1로 대응해야 하므로, 비어 있는 슬롯(`.empty`)도
     /// 걸러내지 않고 자리를 지킨 채 저장한다. 매칭에는 `activeToggleBindings`를 쓴다.
@@ -346,7 +381,97 @@ final class Preferences {
         toggleBindings.filter { !$0.isEmpty }
     }
 
-    /// 전역 키 탭이 개입하지 않을 앱의 번들 ID 목록.
+    /// 키 입력을 원격/게스트 OS로 그대로 넘겨야 하는, 널리 쓰이는 앱들.
+    /// "키 통과" 목록의 초기값이자 그 탭의 "초기화" 버튼이 되돌리는 대상이다.
+    /// 판정에는 직접 쓰이지 않는다 — 최초 실행 때 목록에 채워 넣고,
+    /// 그 뒤로는 사용자가 자유롭게 지우거나 더할 수 있다.
+    ///
+    /// 설치되어 있지 않은 항목은 설정 화면에 나타나지 않고 매칭도 되지 않으므로,
+    /// 번들 ID가 틀렸거나 앱 이름이 바뀌어도 해로운 영향은 없다.
+    /// 앞의 셋은 이 저장소에서 실제 설치본으로 확인했고, 나머지는 통용되는 값이다.
+    static let knownRemoteApps: [String] = [
+        "com.google.Chrome.app.cmkncekebbebpfilplodngbpllndjkfo",  // Chrome 원격 데스크톱(PWA)
+        "com.microsoft.rdc.macos",           // Windows App (구 Microsoft Remote Desktop)
+        "com.utmapp.UTM",                    // UTM
+        "com.apple.ScreenSharing",           // 화면 공유
+        "com.parallels.desktop.console",     // Parallels Desktop
+        "com.vmware.fusion",                 // VMware Fusion
+        "org.virtualbox.app.VirtualBoxVM",   // VirtualBox
+        "com.teamviewer.TeamViewer",         // TeamViewer
+        "com.realvnc.vncviewer",             // RealVNC Viewer
+        "com.p5sys.jump.mac.viewer",         // Jump Desktop
+        "com.citrix.receiver.icaviewer.mac"  // Citrix Workspace
+    ]
+
+    /// 키 통과 목록의 기본값 — 알려진 앱 중 실제로 설치된 것만.
+    /// 설치되지 않은 앱까지 넣으면 목록만 지저분해진다.
+    static func defaultPassthroughApps() -> [String] {
+        knownRemoteApps.filter {
+            NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0) != nil
+        }
+    }
+
+    /// 최초 실행 시 키 통과 목록을 알려진 앱으로 채운다.
+    /// 값이 한 번이라도 저장된 뒤에는 건드리지 않으므로, 사용자가 전부 지워
+    /// 빈 목록으로 둔 상태도 그대로 유지된다.
+    private func seedPassthroughIfNeeded() {
+        guard defaults.object(forKey: "passthroughBundleIDs") == nil else { return }
+        passthroughBundleIDs = Preferences.defaultPassthroughApps()
+    }
+
+    /// 키 통과 목록을 알려진 앱으로 되돌린다.
+    func resetPassthroughApps() {
+        passthroughBundleIDs = Preferences.defaultPassthroughApps()
+    }
+
+    /// 제외 앱 목록을 비운다. 기본값이 빈 목록이다.
+    func resetExcludedApps() {
+        excludedBundleIDs = []
+    }
+
+    /// "키 통과" 앱의 번들 ID 목록 — 한/영을 전환하면서 이벤트도 흘려보낸다.
+    /// 로컬과 원격이 함께 전환되므로, 양쪽 IME 상태를 같이 맞추고 싶을 때 쓴다.
+    var passthroughBundleIDs: [String] {
+        get { defaults.stringArray(forKey: "passthroughBundleIDs") ?? [] }
+        set {
+            defaults.set(newValue, forKey: "passthroughBundleIDs")
+            NotificationCenter.default.post(name: Preferences.excludedAppsDidChange, object: nil)
+        }
+    }
+
+    /// 사용자가 꺼둔 번들 ID. 내장 목록과 직접 추가한 목록 양쪽에 적용된다.
+    /// 기본이 "전부 켜짐"이므로 끈 것만 저장한다 — 나중에 내장 목록에 앱이
+    /// 추가되어도 별도 마이그레이션 없이 곧바로 적용된다.
+    /// 직접 추가한 앱도 목록에서 지우지 않고 잠시 끌 수 있다.
+    var disabledExclusions: [String] {
+        get { defaults.stringArray(forKey: "disabledExclusions") ?? [] }
+        set {
+            defaults.set(newValue, forKey: "disabledExclusions")
+            NotificationCenter.default.post(name: Preferences.excludedAppsDidChange, object: nil)
+        }
+    }
+
+    /// 해당 앱이 전면일 때 전역 키 탭이 취할 동작.
+    /// 체크를 꺼둔 앱은 어느 목록에 있든 평소대로 동작한다.
+    func appKeyMode(_ bundleID: String) -> AppKeyMode {
+        guard !disabledExclusions.contains(bundleID) else { return .normal }
+        if passthroughBundleIDs.contains(bundleID) { return .toggleAndPass }
+        if excludedBundleIDs.contains(bundleID) { return .passthrough }
+        return .normal
+    }
+
+    /// 체크 상태를 바꾼다. 켜면 `disabledExclusions`에서 빼고, 끄면 넣는다.
+    func setExclusion(_ bundleID: String, enabled: Bool) {
+        var disabled = disabledExclusions
+        if enabled {
+            disabled.removeAll { $0 == bundleID }
+        } else if !disabled.contains(bundleID) {
+            disabled.append(bundleID)
+        }
+        disabledExclusions = disabled
+    }
+
+    /// 사용자가 직접 추가한 앱의 번들 ID 목록.
     ///
     /// 원격 데스크톱이나 VM처럼 키 입력을 그대로 원격/게스트 OS에 넘겨야 하는
     /// 앱을 위한 것이다. 이 목록의 앱이 전면에 있으면 토글 키를 포함해 모든

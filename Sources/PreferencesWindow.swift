@@ -127,6 +127,147 @@ final class KeyRecorderView: NSView {
     }
 }
 
+// MARK: - AppListView
+
+/// 번들 ID 목록을 "체크박스 + 아이콘 + 앱 이름" 행으로 보여주는 리스트박스.
+/// 두 앱 목록 탭이 같은 모양을 공유한다.
+///
+/// 항목이 많아야 십수 개라 셀 재사용은 하지 않고 행마다 새로 만든다.
+final class AppListView: NSScrollView, NSTableViewDataSource, NSTableViewDelegate {
+    private let table = NSTableView()
+    private(set) var items: [String] = []
+
+    /// 행의 체크 상태를 묻는다.
+    var isChecked: (String) -> Bool = { _ in true }
+    /// 사용자가 체크를 바꿨을 때 호출.
+    var onCheck: (String, Bool) -> Void = { _, _ in }
+    /// 선택이 바뀔 때 호출 — 제거 버튼 활성화 판단용.
+    var onSelectionChange: (String?) -> Void = { _ in }
+    /// 목록이 비었을 때 보여줄 문구.
+    var emptyMessage = "항목 없음"
+
+    var selectedItem: String? {
+        let row = table.selectedRow
+        return items.indices.contains(row) ? items[row] : nil
+    }
+
+    init(height: CGFloat) {
+        super.init(frame: .zero)
+
+        let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("app"))
+        column.resizingMask = .autoresizingMask
+        table.addTableColumn(column)
+        table.headerView = nil
+        table.rowHeight = 22
+        table.usesAlternatingRowBackgroundColors = true
+        table.style = .inset
+        table.dataSource = self
+        table.delegate = self
+
+        documentView = table
+        hasVerticalScroller = true
+        borderType = .bezelBorder
+        autohidesScrollers = true
+        translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            widthAnchor.constraint(greaterThanOrEqualToConstant: 380),
+            heightAnchor.constraint(equalToConstant: height)
+        ])
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    func reload(_ newItems: [String]) {
+        items = newItems
+        table.reloadData()
+        onSelectionChange(selectedItem)
+    }
+
+    // MARK: NSTableView
+
+    func numberOfRows(in tableView: NSTableView) -> Int {
+        items.isEmpty ? 1 : items.count
+    }
+
+    func tableView(_ tableView: NSTableView,
+                   viewFor tableColumn: NSTableColumn?,
+                   row: Int) -> NSView? {
+        guard !items.isEmpty else {
+            let label = NSTextField(labelWithString: emptyMessage)
+            label.font = NSFont.systemFont(ofSize: 11)
+            label.textColor = .tertiaryLabelColor
+            return label
+        }
+
+        let bundleID = items[row]
+        let cell = NSStackView()
+        cell.orientation = .horizontal
+        cell.alignment = .centerY
+        cell.spacing = 6
+
+        let check = NSButton(checkboxWithTitle: "", target: self, action: #selector(checkToggled(_:)))
+        check.state = isChecked(bundleID) ? .on : .off
+        check.tag = row
+        cell.addArrangedSubview(check)
+
+        if let icon = AppListView.icon(for: bundleID) {
+            let iconView = NSImageView(image: icon)
+            iconView.imageScaling = .scaleProportionallyDown
+            iconView.translatesAutoresizingMaskIntoConstraints = false
+            NSLayoutConstraint.activate([
+                iconView.widthAnchor.constraint(equalToConstant: 16),
+                iconView.heightAnchor.constraint(equalToConstant: 16)
+            ])
+            cell.addArrangedSubview(iconView)
+        }
+
+        let label = NSTextField(labelWithString: AppListView.name(for: bundleID))
+        label.font = NSFont.systemFont(ofSize: 12)
+        // 같은 이름의 앱(예: Chrome 앱 여러 개)을 구분할 수 있도록.
+        label.toolTip = bundleID
+        cell.addArrangedSubview(label)
+
+        return cell
+    }
+
+    /// 목록이 비었을 때는 안내 문구 한 줄이므로 선택을 막는다.
+    func tableView(_ tableView: NSTableView, shouldSelectRow row: Int) -> Bool {
+        !items.isEmpty
+    }
+
+    func tableViewSelectionDidChange(_ notification: Notification) {
+        onSelectionChange(selectedItem)
+    }
+
+    @objc private func checkToggled(_ sender: NSButton) {
+        guard items.indices.contains(sender.tag) else { return }
+        onCheck(items[sender.tag], sender.state == .on)
+    }
+
+    // MARK: 앱 메타데이터
+
+    /// 설치되어 있지 않으면(제거된 앱 등) 번들 ID를 그대로 보여준다.
+    static func name(for bundleID: String) -> String {
+        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else {
+            return bundleID
+        }
+        return FileManager.default.displayName(atPath: url.path)
+    }
+
+    static func icon(for bundleID: String) -> NSImage? {
+        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else {
+            return nil
+        }
+        let icon = NSWorkspace.shared.icon(forFile: url.path)
+        icon.size = NSSize(width: 16, height: 16)
+        return icon
+    }
+
+    static func isInstalled(_ bundleID: String) -> Bool {
+        NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) != nil
+    }
+}
+
 // MARK: - Preferences Window
 
 /// Esc 키로 창을 닫도록 함. 기본 responder 체인은 cancelOperation:을
@@ -143,6 +284,34 @@ private final class PrefsTabController: NSTabViewController {
     override var title: String? {
         get { "ra1n IME 환경설정" }
         set { }
+    }
+
+    /// 첫 표시에서 한 번만 창을 중앙에 다시 놓기 위한 플래그.
+    /// 이후에는 사용자가 옮긴 위치를 존중한다.
+    private var didInitialSize = false
+
+    /// 최초 표시에는 창 생성 시의 contentRect가 그대로 남아 내용보다 큰 창이 뜬다.
+    /// 탭을 전환하면 그때 NSTabViewController가 크기를 다시 잡기 때문에
+    /// "처음엔 컸다가 탭을 옮기면 줄어드는" 것처럼 보인다. 표시 직전에 직접 맞춘다.
+    override func viewWillAppear() {
+        super.viewWillAppear()
+        sizeWindowToSelectedTab()
+    }
+
+    func sizeWindowToSelectedTab() {
+        guard let window = view.window,
+              tabViewItems.indices.contains(selectedTabViewItemIndex),
+              let pane = tabViewItems[selectedTabViewItemIndex].viewController?.view
+        else { return }
+
+        pane.layoutSubtreeIfNeeded()
+        // setContentSize는 좌하단을 고정한 채 크기를 바꾸므로,
+        // 처음 줄어들 때는 중앙 정렬을 다시 해줘야 화면 가운데에 뜬다.
+        window.setContentSize(pane.fittingSize)
+        if !didInitialSize {
+            didInitialSize = true
+            window.center()
+        }
     }
 }
 
@@ -174,12 +343,19 @@ final class PreferencesWindowController: NSWindowController, NSWindowDelegate {
         target: nil, action: nil)
     /// 제외 앱 목록을 행 단위로 그리는 컨테이너. 항목이 몇 개 안 되므로
     /// NSTableView 대신 스택뷰를 매번 다시 구성한다.
-    private let excludedListStack = NSStackView()
-    /// 목록 길이에 따라 탭 높이를 다시 알려주기 위한 참조.
-    /// 탭 아이템이 강하게 들고 있으므로 weak로 충분하다.
-    private weak var excludedPaneController: NSViewController?
+    /// 내장 목록(설치된 것만)과 사용자가 직접 추가한 목록.
+    /// 키 통과 앱 — 한/영도 전환하고 이벤트도 흘려보낸다.
+    private let passList = AppListView(height: 140)
+    private let passRemoveBtn = NSButton(title: "제거", target: nil, action: nil)
+    /// 제외 앱 — 한/영을 전환하지 않고 흘려보내기만 한다. 내장 목록이 여기 붙는다.
+    private let excludeList = AppListView(height: 140)
+    private let excludeRemoveBtn = NSButton(title: "제거", target: nil, action: nil)
     private let debugCheckbox = NSButton(checkboxWithTitle: "디버그 로그",
                                          target: nil, action: nil)
+    private let mouseLogCheckbox = NSButton(checkboxWithTitle: "마우스 로그 포함",
+                                            target: nil, action: nil)
+    private let focusLogCheckbox = NSButton(checkboxWithTitle: "창 전환 로그 포함",
+                                            target: nil, action: nil)
     private let debugViewBtn = NSButton(title: "로그 보기", target: nil, action: nil)
 
     private convenience init() {
@@ -205,11 +381,8 @@ final class PreferencesWindowController: NSWindowController, NSWindowDelegate {
         tabs.addTabViewItem(pane("일반", symbol: "gearshape", content: generalPane()))
         tabs.addTabViewItem(pane("토글 키", symbol: "keyboard", content: toggleKeyPane()))
 
-        // 제외 앱 탭은 목록 길이에 따라 높이가 변하므로 컨트롤러를 들고 있다가
-        // 목록을 다시 그릴 때 preferredContentSize를 갱신한다.
-        let excluded = pane("제외 앱", symbol: "hand.raised", content: excludedPane())
-        excludedPaneController = excluded.viewController
-        tabs.addTabViewItem(excluded)
+        tabs.addTabViewItem(pane("키 통과", symbol: "arrow.right", content: passPane()))
+        tabs.addTabViewItem(pane("제외 앱", symbol: "hand.raised", content: excludePane()))
 
         tabs.addTabViewItem(pane("고급", symbol: "wrench.and.screwdriver", content: advancedPane()))
 
@@ -242,6 +415,9 @@ final class PreferencesWindowController: NSWindowController, NSWindowDelegate {
         let vc = NSViewController()
         vc.view = container
         vc.title = title
+        // 탭마다 선호 크기를 알려야 NSTabViewController가 전환 시 창을 맞춘다.
+        container.layoutSubtreeIfNeeded()
+        vc.preferredContentSize = container.fittingSize
 
         let item = NSTabViewItem(viewController: vc)
         item.label = title
@@ -304,31 +480,93 @@ final class PreferencesWindowController: NSWindowController, NSWindowDelegate {
         return s
     }
 
-    private func excludedPane() -> NSStackView {
+    private func passPane() -> NSStackView {
         let s = NSStackView()
 
-        section(s, "토글 키를 가로채지 않을 앱")
-
         let hint = NSTextField(wrappingLabelWithString:
-            "원격 데스크톱·가상머신처럼 키를 그대로 전달해야 하는 앱을 등록하세요. "
-            + "등록한 앱이 전면에 있으면 토글 키가 원격/게스트 OS로 넘어가고, ra1n IME는 개입하지 않습니다.")
+            "한/영을 전환하면서 토글 키를 그대로 흘려보냅니다. "
+            + "로컬과 원격이 함께 전환되므로 Mac에서 Mac으로 접속해 양쪽 상태를 "
+            + "같이 맞추고 싶을 때 씁니다.\n"
+            + "알려진 원격·가상화 앱 중 설치된 것이 처음에 등록되어 있습니다.")
         hint.font = NSFont.systemFont(ofSize: 11)
         hint.textColor = .tertiaryLabelColor
         hint.preferredMaxLayoutWidth = 380
         s.addArrangedSubview(hint)
-        s.setCustomSpacing(10, after: hint)
+        s.setCustomSpacing(12, after: hint)
 
-        excludedListStack.orientation = .vertical
-        excludedListStack.alignment = .leading
-        excludedListStack.spacing = 4
-        s.addArrangedSubview(excludedListStack)
-        s.setCustomSpacing(10, after: excludedListStack)
+        passList.emptyMessage = "등록된 앱 없음"
+        passList.isChecked = { !Preferences.shared.disabledExclusions.contains($0) }
+        passList.onCheck = { id, on in Preferences.shared.setExclusion(id, enabled: on) }
+        passList.onSelectionChange = { [weak self] item in
+            self?.passRemoveBtn.isEnabled = (item != nil)
+        }
+        s.addArrangedSubview(passList)
+        s.setCustomSpacing(8, after: passList)
 
-        let addBtn = button("앱 추가…", #selector(addExcludedApp(_:)))
+        s.addArrangedSubview(listButtons(add: #selector(addPassApp(_:)),
+                                         remove: #selector(removePassApp(_:)),
+                                         reset: #selector(resetPassApps(_:)),
+                                         removeBtn: passRemoveBtn,
+                                         resetTip: "알려진 원격·가상화 앱으로 되돌립니다."))
+        return s
+    }
+
+    private func excludePane() -> NSStackView {
+        let s = NSStackView()
+
+        let hint = NSTextField(wrappingLabelWithString:
+            "한/영을 전환하지 않고 토글 키를 그대로 흘려보냅니다. "
+            + "원격 OS의 입력기로 전환할 때 씁니다. 기본으로 등록된 앱은 없습니다.")
+        hint.font = NSFont.systemFont(ofSize: 11)
+        hint.textColor = .tertiaryLabelColor
+        hint.preferredMaxLayoutWidth = 380
+        s.addArrangedSubview(hint)
+        s.setCustomSpacing(12, after: hint)
+
+        excludeList.emptyMessage = "등록된 앱 없음"
+        excludeList.isChecked = { !Preferences.shared.disabledExclusions.contains($0) }
+        excludeList.onCheck = { id, on in Preferences.shared.setExclusion(id, enabled: on) }
+        excludeList.onSelectionChange = { [weak self] item in
+            self?.excludeRemoveBtn.isEnabled = (item != nil)
+        }
+        s.addArrangedSubview(excludeList)
+        s.setCustomSpacing(8, after: excludeList)
+
+        s.addArrangedSubview(listButtons(add: #selector(addExcludeApp(_:)),
+                                         remove: #selector(removeExcludeApp(_:)),
+                                         reset: #selector(resetExcludeApps(_:)),
+                                         removeBtn: excludeRemoveBtn,
+                                         resetTip: "목록을 비웁니다."))
+        return s
+    }
+
+    /// 두 탭이 같은 모양의 추가/제거/초기화 버튼 줄을 쓴다.
+    private func listButtons(add: Selector,
+                             remove: Selector,
+                             reset: Selector,
+                             removeBtn: NSButton,
+                             resetTip: String) -> NSStackView {
+        let addBtn = button("추가…", add)
         addBtn.controlSize = .small
         addBtn.toolTip = "현재 실행 중인 앱 중에서 고릅니다."
-        s.addArrangedSubview(addBtn)
-        return s
+
+        removeBtn.target = self
+        removeBtn.action = remove
+        removeBtn.bezelStyle = .rounded
+        removeBtn.controlSize = .small
+        removeBtn.isEnabled = false
+
+        let resetBtn = button("초기화", reset)
+        resetBtn.controlSize = .small
+        resetBtn.toolTip = resetTip
+
+        let row = NSStackView()
+        row.orientation = .horizontal
+        row.spacing = 8
+        row.addArrangedSubview(addBtn)
+        row.addArrangedSubview(removeBtn)
+        row.addArrangedSubview(resetBtn)
+        return row
     }
 
     private func advancedPane() -> NSStackView {
@@ -352,8 +590,25 @@ final class PreferencesWindowController: NSWindowController, NSWindowDelegate {
         debugViewBtn.controlSize = .small
         debugViewBtn.toolTip = "터미널에서 실시간 로그 스트림을 엽니다. 상세 로그를 보려면 '디버그 로그'를 켜세요."
 
+        mouseLogCheckbox.target = self
+        mouseLogCheckbox.action = #selector(mouseLoggingChanged(_:))
+        mouseLogCheckbox.toolTip = "클릭마다 로그가 남아 양이 많습니다. 필요할 때만 켜세요."
+        focusLogCheckbox.target = self
+        focusLogCheckbox.action = #selector(focusLoggingChanged(_:))
+        focusLogCheckbox.toolTip = "앱이나 창을 옮길 때마다 로그가 남습니다. 필요할 때만 켜세요."
+
         s.addArrangedSubview(debugCheckbox)
-        s.setCustomSpacing(8, after: debugCheckbox)
+        // 디버그 로그에 딸린 옵션임을 들여쓰기로 나타낸다.
+        let subRows = NSStackView()
+        subRows.orientation = .vertical
+        subRows.alignment = .leading
+        subRows.spacing = 4
+        subRows.edgeInsets = NSEdgeInsets(top: 0, left: 20, bottom: 0, right: 0)
+        subRows.addArrangedSubview(mouseLogCheckbox)
+        subRows.addArrangedSubview(focusLogCheckbox)
+        s.addArrangedSubview(subRows)
+        s.setCustomSpacing(8, after: subRows)
+
         s.addArrangedSubview(debugViewBtn)
         return s
     }
@@ -405,138 +660,13 @@ final class PreferencesWindowController: NSWindowController, NSWindowDelegate {
         activateKoreanCheckbox.state = Preferences.shared.activateInKorean ? .on : .off
         rememberModePerAppCheckbox.state = Preferences.shared.rememberModePerApp ? .on : .off
         debugCheckbox.state = Preferences.shared.debugLogging ? .on : .off
-        rebuildExcludedList()
+        mouseLogCheckbox.state = Preferences.shared.includeMouseLogs ? .on : .off
+        focusLogCheckbox.state = Preferences.shared.includeFocusLogs ? .on : .off
+        syncSubLogEnabled()
+        reloadAppLists()
     }
 
-    // MARK: - 제외 앱 목록
-
-    /// 저장된 목록으로 행을 다시 그린다. 행 수에 따라 창 높이가 달라지므로
-    /// 마지막에 창 크기를 내용에 맞춰 다시 잡는다.
-    private func rebuildExcludedList() {
-        for view in excludedListStack.arrangedSubviews {
-            excludedListStack.removeArrangedSubview(view)
-            view.removeFromSuperview()
-        }
-
-        let ids = Preferences.shared.excludedBundleIDs
-        if ids.isEmpty {
-            let empty = NSTextField(labelWithString: "등록된 앱 없음")
-            empty.font = NSFont.systemFont(ofSize: 11)
-            empty.textColor = .tertiaryLabelColor
-            excludedListStack.addArrangedSubview(empty)
-        } else {
-            for id in ids {
-                excludedListStack.addArrangedSubview(excludedRow(for: id))
-            }
-        }
-
-        // 행 수가 바뀌면 탭 높이도 달라진다. NSTabViewController가
-        // 창 크기를 다시 잡도록 선호 크기를 갱신한다.
-        if let vc = excludedPaneController {
-            vc.preferredContentSize = vc.view.fittingSize
-        }
-    }
-
-    private func excludedRow(for bundleID: String) -> NSView {
-        let row = NSStackView()
-        row.orientation = .horizontal
-        row.alignment = .centerY
-        row.spacing = 6
-
-        if let icon = appIcon(for: bundleID) {
-            let iconView = NSImageView(image: icon)
-            iconView.imageScaling = .scaleProportionallyDown
-            iconView.translatesAutoresizingMaskIntoConstraints = false
-            NSLayoutConstraint.activate([
-                iconView.widthAnchor.constraint(equalToConstant: 16),
-                iconView.heightAnchor.constraint(equalToConstant: 16)
-            ])
-            row.addArrangedSubview(iconView)
-        }
-
-        let name = NSTextField(labelWithString: appName(for: bundleID))
-        name.font = NSFont.systemFont(ofSize: 12)
-        // 같은 이름의 앱(예: Chrome 앱 여러 개)을 구분할 수 있도록 번들 ID를 툴팁에.
-        name.toolTip = bundleID
-        row.addArrangedSubview(name)
-
-        let removeBtn = NSButton(title: "제거", target: self, action: #selector(removeExcludedApp(_:)))
-        removeBtn.bezelStyle = .rounded
-        removeBtn.controlSize = .small
-        removeBtn.identifier = NSUserInterfaceItemIdentifier(bundleID)
-        row.addArrangedSubview(removeBtn)
-
-        return row
-    }
-
-    /// 설치되어 있지 않으면(제거된 앱 등) 번들 ID를 그대로 보여준다.
-    private func appName(for bundleID: String) -> String {
-        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else {
-            return bundleID
-        }
-        return FileManager.default.displayName(atPath: url.path)
-    }
-
-    private func appIcon(for bundleID: String) -> NSImage? {
-        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else {
-            return nil
-        }
-        let icon = NSWorkspace.shared.icon(forFile: url.path)
-        icon.size = NSSize(width: 16, height: 16)
-        return icon
-    }
-
-    /// 실행 중인 앱을 메뉴로 띄워 고르게 한다. 파일 선택 방식보다
-    /// 원격 데스크톱 창을 띄워둔 채로 바로 등록하기 편하다.
-    @objc private func addExcludedApp(_ sender: NSButton) {
-        let already = Set(Preferences.shared.excludedBundleIDs)
-        let candidates = NSWorkspace.shared.runningApplications
-            .filter { $0.activationPolicy == .regular }
-            .compactMap { app -> (String, String)? in
-                guard let id = app.bundleIdentifier,
-                      id != Bundle.main.bundleIdentifier,
-                      !already.contains(id) else { return nil }
-                return (id, app.localizedName ?? id)
-            }
-            .sorted { $0.1.localizedStandardCompare($1.1) == .orderedAscending }
-
-        let menu = NSMenu()
-        if candidates.isEmpty {
-            let item = NSMenuItem(title: "추가할 수 있는 앱 없음", action: nil, keyEquivalent: "")
-            item.isEnabled = false
-            menu.addItem(item)
-        } else {
-            for (id, name) in candidates {
-                let item = NSMenuItem(title: name,
-                                      action: #selector(pickExcludedApp(_:)),
-                                      keyEquivalent: "")
-                item.target = self
-                item.representedObject = id
-                item.toolTip = id
-                item.image = appIcon(for: id)
-                menu.addItem(item)
-            }
-        }
-        menu.popUp(positioning: nil,
-                   at: NSPoint(x: 0, y: sender.bounds.height + 4),
-                   in: sender)
-    }
-
-    @objc private func pickExcludedApp(_ sender: NSMenuItem) {
-        guard let id = sender.representedObject as? String else { return }
-        var ids = Preferences.shared.excludedBundleIDs
-        guard !ids.contains(id) else { return }
-        ids.append(id)
-        Preferences.shared.excludedBundleIDs = ids
-        rebuildExcludedList()
-    }
-
-    @objc private func removeExcludedApp(_ sender: NSButton) {
-        guard let id = sender.identifier?.rawValue else { return }
-        Preferences.shared.excludedBundleIDs =
-            Preferences.shared.excludedBundleIDs.filter { $0 != id }
-        rebuildExcludedList()
-    }
+    // MARK: - 앱 목록
 
     func show() {
         loadFromPrefs()
@@ -546,6 +676,8 @@ final class PreferencesWindowController: NSWindowController, NSWindowDelegate {
         NSApp.setActivationPolicy(.regular)
         NSApp.mainMenu = makeMainMenu()
         NSApp.activate(ignoringOtherApps: true)
+        // 창을 닫았다 다시 여는 경우 viewWillAppear가 다시 오지 않을 수 있다.
+        (window?.contentViewController as? PrefsTabController)?.sizeWindowToSelectedTab()
         window?.makeKeyAndOrderFront(nil)
     }
 
@@ -610,8 +742,140 @@ final class PreferencesWindowController: NSWindowController, NSWindowDelegate {
     @objc private func rememberModePerAppChanged(_ sender: NSButton) {
         Preferences.shared.rememberModePerApp = (sender.state == .on)
     }
+
+    /// 두 리스트를 저장된 설정으로 다시 채운다.
+    /// 알려진 앱 목록은 최초 실행 때 키 통과 목록에 심어지므로 여기서는 섞지 않는다.
+    private func reloadAppLists() {
+        passList.reload(Preferences.shared.passthroughBundleIDs)
+        excludeList.reload(Preferences.shared.excludedBundleIDs)
+    }
+
+    /// 실행 중인 앱을 메뉴로 띄워 고르게 한다. 파일 선택 방식보다
+    /// 원격 데스크톱 창을 띄워둔 채로 바로 등록하기 편하다.
+    ///
+    /// 두 목록은 배타적이므로, 이미 어느 한쪽에 등록된 앱은 후보에서 뺀다.
+    private func showAppPicker(from sender: NSButton, action: Selector) {
+        let taken = Set(Preferences.shared.excludedBundleIDs)
+            .union(Preferences.shared.passthroughBundleIDs)
+
+        let candidates = NSWorkspace.shared.runningApplications
+            .filter { $0.activationPolicy == .regular }
+            .compactMap { app -> (String, String)? in
+                guard let id = app.bundleIdentifier,
+                      id != Bundle.main.bundleIdentifier,
+                      !taken.contains(id) else { return nil }
+                return (id, app.localizedName ?? id)
+            }
+            .sorted { $0.1.localizedStandardCompare($1.1) == .orderedAscending }
+
+        let menu = NSMenu()
+        if candidates.isEmpty {
+            let item = NSMenuItem(title: "추가할 수 있는 앱 없음", action: nil, keyEquivalent: "")
+            item.isEnabled = false
+            menu.addItem(item)
+        } else {
+            for (id, name) in candidates {
+                let item = NSMenuItem(title: name, action: action, keyEquivalent: "")
+                item.target = self
+                item.representedObject = id
+                item.toolTip = id
+                item.image = AppListView.icon(for: id)
+                menu.addItem(item)
+            }
+        }
+        menu.popUp(positioning: nil,
+                   at: NSPoint(x: 0, y: sender.bounds.height + 4),
+                   in: sender)
+    }
+
+    @objc private func addPassApp(_ sender: NSButton) {
+        showAppPicker(from: sender, action: #selector(pickPassApp(_:)))
+    }
+
+    @objc private func addExcludeApp(_ sender: NSButton) {
+        showAppPicker(from: sender, action: #selector(pickExcludeApp(_:)))
+    }
+
+    @objc private func pickPassApp(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String else { return }
+        var ids = Preferences.shared.passthroughBundleIDs
+        guard !ids.contains(id) else { return }
+        ids.append(id)
+        Preferences.shared.passthroughBundleIDs = ids
+        reloadAppLists()
+    }
+
+    @objc private func pickExcludeApp(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String else { return }
+        var ids = Preferences.shared.excludedBundleIDs
+        guard !ids.contains(id) else { return }
+        ids.append(id)
+        Preferences.shared.excludedBundleIDs = ids
+        reloadAppLists()
+    }
+
+    @objc private func removePassApp(_ sender: NSButton) {
+        guard let id = passList.selectedItem else { return }
+        Preferences.shared.passthroughBundleIDs =
+            Preferences.shared.passthroughBundleIDs.filter { $0 != id }
+        // 지운 앱의 체크 상태까지 남겨둘 이유가 없다.
+        Preferences.shared.setExclusion(id, enabled: true)
+        reloadAppLists()
+    }
+
+    @objc private func removeExcludeApp(_ sender: NSButton) {
+        guard let id = excludeList.selectedItem else { return }
+        Preferences.shared.excludedBundleIDs =
+            Preferences.shared.excludedBundleIDs.filter { $0 != id }
+        Preferences.shared.setExclusion(id, enabled: true)
+        reloadAppLists()
+    }
+
+    @objc private func resetPassApps(_ sender: NSButton) {
+        guard confirmReset("키 통과 목록을 초기화할까요?",
+                           "알려진 원격·가상화 앱 중 설치된 것으로 되돌립니다. "
+                           + "직접 추가한 앱은 사라집니다.") else { return }
+        Preferences.shared.resetPassthroughApps()
+        reloadAppLists()
+    }
+
+    @objc private func resetExcludeApps(_ sender: NSButton) {
+        guard confirmReset("제외 앱 목록을 초기화할까요?",
+                           "등록한 앱이 모두 사라집니다.") else { return }
+        Preferences.shared.resetExcludedApps()
+        reloadAppLists()
+    }
+
+    /// 초기화는 되돌릴 수 없으므로 한 번 묻는다.
+    private func confirmReset(_ title: String, _ detail: String) -> Bool {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = detail
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "초기화")
+        alert.addButton(withTitle: "취소")
+        return alert.runModal() == .alertFirstButtonReturn
+    }
+
+    @objc private func mouseLoggingChanged(_ sender: NSButton) {
+        Preferences.shared.includeMouseLogs = (sender.state == .on)
+    }
+
+    @objc private func focusLoggingChanged(_ sender: NSButton) {
+        Preferences.shared.includeFocusLogs = (sender.state == .on)
+    }
+
+    /// 하위 로그 옵션들은 디버그 로그에 딸려 있으므로 상위가 꺼져 있으면 만질 수 없다.
+    /// 체크 상태 자체는 그대로 두고, 로거가 두 값을 모두 확인해 출력을 막는다.
+    private func syncSubLogEnabled() {
+        let on = Preferences.shared.debugLogging
+        mouseLogCheckbox.isEnabled = on
+        focusLogCheckbox.isEnabled = on
+    }
+
     @objc private func debugLoggingChanged(_ sender: NSButton) {
         Preferences.shared.debugLogging = (sender.state == .on)
+        syncSubLogEnabled()
     }
 
     /// 터미널에서 실시간 로그 스트림을 연다.

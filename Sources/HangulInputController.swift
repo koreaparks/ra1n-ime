@@ -13,6 +13,16 @@ import OSLog
 ///
 /// 단, OSLog의 컴파일 타임 보간/Redaction 기능은 사용할 수 없음.
 /// 사용자가 명시적으로 켜는 진단 로그이므로 문제 없음.
+/// 로그 종류. `general` 외에는 발생 빈도가 높아 각자 별도 스위치를 둔다.
+enum LogKind {
+    /// 기본 — `debugLogging`만 보면 된다.
+    case general
+    /// 마우스 클릭이 유발한 로그.
+    case mouse
+    /// 앱·창 포커스 전환이 유발한 로그.
+    case focus
+}
+
 final class DebugLogger {
     /// 로그 조회에 쓰는 os_log 서브시스템.
     /// 설정 창의 "로그 보기"와 `docs/`의 로그 명령이 이 값으로 필터한다.
@@ -33,12 +43,29 @@ final class DebugLogger {
         self.eventLogger = Logger(subsystem: subsystem, category: "event")
     }
 
-    func notice(_ message: @autoclosure () -> String) {
+    /// `kind`로 분류하면 해당 종류의 스위치까지 켜야 출력된다.
+    /// 어느 경우든 `debugLogging`이 꺼져 있으면 아무 것도 남지 않는다.
+    func notice(_ message: @autoclosure () -> String, kind: LogKind = .general) {
         guard Preferences.shared.debugLogging else { return }
+        switch kind {
+        case .general: break
+        case .mouse: guard Preferences.shared.includeMouseLogs else { return }
+        case .focus: guard Preferences.shared.includeFocusLogs else { return }
+        }
         // Logger가 @escaping 보간 빌더를 사용하므로,
         // 비escaping autoclosure를 넘기기 전에 문자열을 구체화.
         let msg = message()
         logger.notice("\(msg, privacy: .public)")
+    }
+
+    /// 마우스 클릭처럼 양이 많은 로그.
+    func mouse(_ message: @autoclosure () -> String) {
+        notice(message(), kind: .mouse)
+    }
+
+    /// 앱·창 전환처럼 양이 많은 로그.
+    func focus(_ message: @autoclosure () -> String) {
+        notice(message(), kind: .focus)
     }
 
     /// 드물게 일어나지만 사후 진단에 꼭 필요한 사건(모드 토글, 중복 인스턴스 감지,
@@ -275,7 +302,7 @@ final class HangulInputController: IMKInputController {
         // 증상을 추적할 때 이 값 없이는 로그만으로 앱을 특정할 수 없다.
         let client = sender as? IMKTextInput
         let bundleID = client?.bundleIdentifier()
-        imeLog.notice("RA1N activateServer bundle=\(bundleID ?? "?")")
+        imeLog.focus("RA1N activateServer bundle=\(bundleID ?? "?")")
         super.activateServer(sender)
         automaton.reset()
         // 포커스 이동 시 새 클라이언트의 속성을 다시 로깅.
@@ -301,7 +328,7 @@ final class HangulInputController: IMKInputController {
 
     override func deactivateServer(_ sender: Any!) {
         let bundleID = (sender as? IMKTextInput)?.bundleIdentifier()
-        imeLog.notice("RA1N deactivateServer bundle=\(bundleID ?? "?")")
+        imeLog.focus("RA1N deactivateServer bundle=\(bundleID ?? "?")")
         endComposition(sender: sender)
         if HangulInputController.current === self {
             HangulInputController.current = nil
@@ -313,18 +340,21 @@ final class HangulInputController: IMKInputController {
     /// 시스템 수준 마우스 다운 훅에서 호출.
     /// 포커스 변경 클릭이 전파되기 전에 진행 중인 조합을 먼저 커밋.
     /// handleFlagsChanged의 Cmd-down 선제 커밋과 대응하는 마우스 버전.
-    func commitCurrent() {
+    /// - Parameter fromMouse: ClickMonitor가 부른 경우 true.
+    ///   클릭마다 호출되므로 이 경로의 로그는 마우스 로그로 분류한다.
+    ///   토글 키 경로에서는 조합 상태가 진단에 중요하므로 그대로 남긴다.
+    func commitCurrent(fromMouse: Bool = false) {
         guard let sender = currentClient else {
-            imeLog.notice("RA1N commitCurrent: no currentClient")
+            imeLog.notice("RA1N commitCurrent: no currentClient", kind: fromMouse ? .mouse : .general)
             return
         }
         // 포커스를 잃으려는 클라이언트에게 이유 없는 insertText를 호출하면
         // VSCode가 크래시난 적이 있으므로, 실제로 조합 중일 때만 호출.
         guard !automaton.currentComposition().isEmpty else {
-            imeLog.notice("RA1N commitCurrent: nothing composing")
+            imeLog.notice("RA1N commitCurrent: nothing composing", kind: fromMouse ? .mouse : .general)
             return
         }
-        imeLog.notice("RA1N commitCurrent: committing")
+        imeLog.notice("RA1N commitCurrent: committing", kind: fromMouse ? .mouse : .general)
         endComposition(sender: sender)
     }
 
@@ -345,7 +375,7 @@ final class HangulInputController: IMKInputController {
                             withModifier flags: Int,
                             continueTracking keepTracking: UnsafeMutablePointer<ObjCBool>!,
                             client sender: Any!) -> Bool {
-        imeLog.notice("RA1N mouseDown idx=\(index)")
+        imeLog.mouse("RA1N mouseDown idx=\(index)")
         endComposition(sender: sender)
         if let kt = keepTracking { kt.pointee = false }
         return false  // 클릭이 클라이언트에 전파되도록 허용.
@@ -515,8 +545,10 @@ final class HangulInputController: IMKInputController {
         defer { automaton.reset() }
         guard let client = sender as? IMKTextInput else { return }
         let composing = automaton.currentComposition()
-        imeLog.notice("RA1N endComposition composing=\(composing)")
+        // 포커스가 바뀔 때마다 불리므로, 삽입할 것이 없으면 로그도 남기지 않는다.
+        // 빈 조합까지 찍으면 클릭·앱 전환만으로 로그가 가득 찬다.
         if !composing.isEmpty {
+            imeLog.notice("RA1N endComposition composing=\(composing)")
             client.insertText(composing, replacementRange: NSRange(location: NSNotFound, length: 0))
         }
     }
