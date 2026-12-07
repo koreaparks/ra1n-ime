@@ -58,6 +58,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var globalTap: GlobalKeyTap?
     var clickMonitor: ClickMonitor?
     var statusBar: StatusBarController?
+    var reconnector: InputSourceReconnector?
     func applicationDidFinishLaunching(_ notification: Notification) {
         // 설정 도우미 모드: 일반 앱 창으로 승격해 도우미만 표시하고 입력기 초기화는 건너뜀.
         if isSetupMode {
@@ -71,6 +72,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         clickMonitor = ClickMonitor()
         clickMonitor?.start()
         statusBar = StatusBarController()
+        // Raycast 등이 입력 소스를 잠깐 바꿨다 되돌린 뒤 입력창이 다시 연결되지
+        // 않는 상태를 감지해 복구한다.
+        reconnector = InputSourceReconnector()
+        reconnector?.start()
 
         // 시스템 입력 소스가 우리 것으로 전환될 때(한국어 IME, ABC 등에서)
         // 한글 모드로 시작할지 여부를 결정.

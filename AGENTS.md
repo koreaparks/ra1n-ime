@@ -85,6 +85,13 @@
 - `Sources/ClickMonitor.swift` — system-level 마우스 down 관찰 → focus 이동 전에 미리 commit.
 - 자세한 내용은 "VSCode chat" 섹션의 ClickMonitor 주의사항 참고.
 
+### 입력 소스 복귀 후 재연결 (InputSourceReconnector)
+
+- `Sources/InputSourceReconnector.swift` — 다른 앱이 입력 소스를 잠깐 바꿨다 ra1nIME로 되돌렸는데, 원래 입력창에 `activateServer`가 다시 오지 않는 상태를 감지해 다른 소스 → ra1nIME 재선택으로 복구한다.
+- 재현: Raycast "입력 소스 자동 전환"(열 때 ABC, 닫을 때 복귀)을 켠 채 입력창에서 Raycast를 열고 Esc로 닫는다. 복구가 없으면 이후 입력이 영문으로 나오고, 토글로도 풀리지 않으며, 입력창을 다시 클릭해야 풀린다. Raycast 패널은 앱을 활성화하지 않고 키보드 포커스만 가져가므로 원래 앱 쪽에서 재활성화가 일어나지 않는다.
+- 개입 조건: ra1nIME를 떠나는 순간 끊긴 연결(`HangulInputController.lastDeactivation`)이 있고, 돌아온 뒤 0.3초 동안 `activationSerial`이 그대로이며, 그 앱이 여전히 전면일 때만 움직인다. 평소 메뉴 막대 전환은 재연결이 즉시 오므로 영향이 없다.
+- 복구 시도·성공·실패는 `DebugLogger.event`로 항상 남는다.
+
 ### setMarkedText / insertText 호출 위치
 
 - `setMarker(s)`: composing 중 매번. `replacementRange: NSNotFound`로 selection 자동 replace 활용.
@@ -113,6 +120,8 @@
 - [ ] IntelliJ: 조합 중 Shift+방향키 한 번에 selection 확장
 - [ ] 일반: 마우스 클릭/드래그가 평소처럼 즉각 반응 (ClickMonitor 지연 없음)
 - [ ] 안정성: VSCode 등에서 조합 중 다른 앱 클릭 반복해도 crash 없음
+- [ ] 입력 소스: Raycast(입력 소스 자동 전환 켬)를 열었다 Esc로 닫은 직후 한글 입력 정상
+- [ ] 입력 소스: 메뉴 막대로 ABC↔ra1nIME 전환 시 깜빡임·추가 전환 없음
 
 회귀 발견 시 즉시 변경 revert 또는 별도 분기 처리. 검증 안 한 채 다음 client로 진행 금지.
 

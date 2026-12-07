@@ -19,6 +19,7 @@ SOURCES     := Sources/main.swift \
                Sources/PreferencesWindow.swift \
                Sources/GlobalKeyTap.swift \
                Sources/ClickMonitor.swift \
+               Sources/InputSourceReconnector.swift \
                Sources/StatusBarController.swift \
                Sources/PermissionChecker.swift \
                Sources/SetupAssistant.swift

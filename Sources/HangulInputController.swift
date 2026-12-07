@@ -106,6 +106,12 @@ final class HangulInputController: IMKInputController {
     nonisolated(unsafe) static weak var current: HangulInputController?
     private weak var currentClient: AnyObject?
 
+    /// activateServer가 불릴 때마다 1씩 오른다. "어느 시점 이후 다시 연결됐는가"를
+    /// 값 비교만으로 판정하려고 둔다(`InputSourceReconnector`).
+    nonisolated(unsafe) static var activationSerial: UInt64 = 0
+    /// 가장 최근에 연결이 끊긴 클라이언트의 번들 ID와 그 시각.
+    nonisolated(unsafe) static var lastDeactivation: (bundleID: String, at: CFAbsoluteTime)?
+
     /// 조합 커밋이 늦게 도착하면 클라이언트가 먼저 소비해버리는 키들.
     /// 조합 중이면 선제 커밋 후 짧은 딜레이를 두고 원본 키를 재주입한다.
     /// GlobalKeyTap과 IMK 경로가 같은 목록을 봐야 하므로 타입 상수로 둔다.
@@ -303,6 +309,7 @@ final class HangulInputController: IMKInputController {
         let client = sender as? IMKTextInput
         let bundleID = client?.bundleIdentifier()
         imeLog.focus("RA1N activateServer bundle=\(bundleID ?? "?")")
+        Self.activationSerial &+= 1
         super.activateServer(sender)
         automaton.reset()
         // 포커스 이동 시 새 클라이언트의 속성을 다시 로깅.
@@ -329,6 +336,9 @@ final class HangulInputController: IMKInputController {
     override func deactivateServer(_ sender: Any!) {
         let bundleID = (sender as? IMKTextInput)?.bundleIdentifier()
         imeLog.focus("RA1N deactivateServer bundle=\(bundleID ?? "?")")
+        if let bundleID {
+            Self.lastDeactivation = (bundleID, CFAbsoluteTimeGetCurrent())
+        }
         endComposition(sender: sender)
         if HangulInputController.current === self {
             HangulInputController.current = nil
