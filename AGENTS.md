@@ -85,13 +85,6 @@
 - `Sources/ClickMonitor.swift` — system-level 마우스 down 관찰 → focus 이동 전에 미리 commit.
 - 자세한 내용은 "VSCode chat" 섹션의 ClickMonitor 주의사항 참고.
 
-### 입력 소스 복귀 후 재연결 (InputSourceReconnector)
-
-- `Sources/InputSourceReconnector.swift` — 다른 앱이 입력 소스를 잠깐 바꿨다 ra1nIME로 되돌렸는데, 원래 입력창에 `activateServer`가 다시 오지 않는 상태를 감지해 다른 소스 → ra1nIME 재선택으로 복구한다.
-- 재현: Raycast "입력 소스 자동 전환"(열 때 ABC, 닫을 때 복귀)을 켠 채 입력창에서 Raycast를 열고 Esc로 닫는다. 복구가 없으면 이후 입력이 영문으로 나오고, 토글로도 풀리지 않으며, 입력창을 다시 클릭해야 풀린다. Raycast 패널은 앱을 활성화하지 않고 키보드 포커스만 가져가므로 원래 앱 쪽에서 재활성화가 일어나지 않는다.
-- 개입 조건: ra1nIME를 떠나는 순간 끊긴 연결(`HangulInputController.lastDeactivation`)이 있고, 돌아온 뒤 0.3초 동안 `activationSerial`이 그대로이며, 그 앱이 여전히 전면일 때만 움직인다. 평소 메뉴 막대 전환은 재연결이 즉시 오므로 영향이 없다.
-- 복구 시도·성공·실패는 `DebugLogger.event`로 항상 남는다.
-
 ### setMarkedText / insertText 호출 위치
 
 - `setMarker(s)`: composing 중 매번. `replacementRange: NSNotFound`로 selection 자동 replace 활용.
@@ -99,6 +92,15 @@
   - IMK 사양상 `insertText`가 활성 마커를 자동으로 commit·해제하므로 명시적 clear가 불필요.
   - 여기서 `setMarkedText("")`를 *추가로* 호출하면 Chromium contenteditable이 이를 별도 조합 lifecycle로 해석해 focus 복귀 시 mirror buffer를 자동 commit → "마마" doubling 재발. (근거 주석: `HangulInputController.endComposition`)
 - `clearMarker`(= `setMarkedText("")`): 백스페이스로 조합을 **완전히 지운 경우에만** 호출. 마지막 자모 잔상 제거가 목적이며, 커밋 경로에서는 쓰지 않는다.
+
+### 입력기가 입력 소스를 재선택해 연결을 복구하지 않는다
+
+- 알려진 한계: Raycast "Auto-switch Input Source"(열 때 ABC, 닫을 때 원래대로)를 켠 채 입력창에서 Raycast를 열었다 닫으면, 입력 소스는 ra1nIME로 돌아오지만 원래 입력창에 `activateServer`가 다시 오지 않아 영문만 입력된다. 토글로는 풀리지 않고 다른 앱에 갔다 오거나 입력창을 다시 클릭해야 풀린다. Raycast 패널은 앱을 활성화하지 않고 키보드 포커스만 가져가므로(WindowServer 로그의 `active key thief`) 원래 앱이 입력 컨텍스트를 다시 활성화할 계기가 없다.
+- 회피: Raycast의 입력 소스 자동 전환을 끄거나 대상을 ra1nIME로 지정한다.
+- 입력기 쪽 자동 복구(다른 소스 → ra1nIME를 `TISSelectInputSource`로 재선택)를 5568398에서 넣었다가 제거했다. 다시 시도하지 않는다. 근거(2026-12-10 로그·실험):
+  - 백그라운드 프로세스가 ABC → ra1nIME로 재선택하면 클라이언트가 `activateServer` 직후 곧바로 `deactivateServer`를 받아 연결이 끊긴 채 남는다. 0.1초 간격과 0.6초 간격 모두 그랬고, 정상 연결 중이던 Orca·Chrome에서도 재현됐다. 실제로 필요한 복구는 성공률이 낮았다.
+  - 토글(switchToSelf)이나 잠금 해제로 ra1nIME에 돌아오면 `activateServer`가 입력 소스 변경 분산 알림보다 먼저 도착한다. 그래서 "복귀 뒤 재연결이 없다"는 판정이 쉽게 오판되고, 오판한 재선택이 멀쩡한 연결을 끊었다.
+  - Raycast 패널 안에서 입력할 때는 전면 앱이 원래 앱 그대로라 "전면 앱이 재연결됐는가"로도 판정할 수 없다.
 
 ## 검증 체크리스트 (각 변경 후 필수)
 
@@ -120,8 +122,6 @@
 - [ ] IntelliJ: 조합 중 Shift+방향키 한 번에 selection 확장
 - [ ] 일반: 마우스 클릭/드래그가 평소처럼 즉각 반응 (ClickMonitor 지연 없음)
 - [ ] 안정성: VSCode 등에서 조합 중 다른 앱 클릭 반복해도 crash 없음
-- [ ] 입력 소스: Raycast(입력 소스 자동 전환 켬)를 열었다 Esc로 닫은 직후 한글 입력 정상
-- [ ] 입력 소스: 메뉴 막대로 ABC↔ra1nIME 전환 시 깜빡임·추가 전환 없음
 
 회귀 발견 시 즉시 변경 revert 또는 별도 분기 처리. 검증 안 한 채 다음 client로 진행 금지.
 

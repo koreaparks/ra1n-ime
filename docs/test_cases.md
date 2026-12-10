@@ -125,13 +125,6 @@
 - 참고: 토글 자체는 키를 **누르는 순간** 발화한다 (`GlobalKeyTap`은 key-down에서 발화).
   따라서 "다른 키를 함께 누르면 토글이 취소된다"는 동작은 설계에 없다.
 
-### E3. 다른 앱이 입력 소스를 바꿨다 되돌린 뒤 입력
-- 시나리오: Raycast의 "입력 소스 자동 전환"(ABC)을 켠 상태로, 한글 모드 입력창에서 Raycast를 열고 몇 글자 친 뒤 Esc로 닫고 바로 한글 입력
-- 기대: 닫은 직후부터 한글이 정상 입력됨. 토글이나 입력창 재클릭이 필요 없어야 함
-- 과거 증상: 입력 소스는 ra1nIME로 돌아왔지만 입력창에 activateServer가 오지 않아 영문만 입력됨
-- 담당 로직: `InputSourceReconnector` (재연결이 없으면 다른 소스 → ra1nIME 재선택)
-- 확인: `log show --predicate 'subsystem == "kr.ra1n.inputmethod.ra1nime" AND category == "event"'`에 "재연결 복구 성공" 기록
-
 ## F. 시각적 표현
 
 ### F1. 마커 밑줄
@@ -161,6 +154,7 @@
 
 - 조합 중 글자 아래 밑줄 표시 — 마커 기반 아키텍처의 본질. Apple 시스템 IME는 인라인 commit으로 회피.
 - VSCode chat의 cursor 한 글자 앞 이동 — Chromium 자체 동작 (인라인 commit으로 해소 가능 추정).
+- Raycast "Auto-switch Input Source"를 켠 채 Raycast를 열었다 닫으면 원래 입력창이 ra1nIME에 다시 연결되지 않아 영문만 입력됨 — 입력 소스 재선택으로는 안정적으로 복구할 수 없어 자동 복구를 넣지 않는다. Raycast 설정에서 자동 전환을 끄거나 대상을 ra1nIME로 지정해 회피. 자세한 근거는 `AGENTS.md`의 "입력기가 입력 소스를 재선택해 연결을 복구하지 않는다".
 
 ## 검증 체크리스트
 
@@ -178,5 +172,4 @@
 - [ ] C1: Notes 1-클릭 cursor 이동
 - [ ] D1~D5: Cmd 조합과 기능키 정상 동작
 - [ ] E1: 토글 전환 시 조합 commit
-- [ ] E3: Raycast를 열었다 닫은 직후 한글 입력 정상
 - [ ] G1: 종합 시나리오 통과
